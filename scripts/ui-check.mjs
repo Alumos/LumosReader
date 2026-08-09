@@ -10,6 +10,7 @@ await new Promise((resolve, reject) => {
 let id = 0;
 const pending = new Map();
 const ranges = [];
+const rangeRequests = [];
 const pageRequests = [];
 const fontDownloads = [];
 const runtimeExceptions = [];
@@ -20,6 +21,10 @@ socket.addEventListener("message", ({ data }) => {
     pending.delete(message.id);
     if (message.error) task.reject(new Error(`${task.method} ${task.expression ?? ""}: ${message.error.message}`));
     else task.resolve(message.result);
+  } else if (message.method === "Network.requestWillBeSent") {
+    const request = message.params.request;
+    const range = request.headers.Range ?? request.headers.range;
+    if (range && request.url.includes("/content")) rangeRequests.push({ url: request.url, range });
   } else if (message.method === "Network.responseReceived") {
     const response = message.params.response;
     if (response.url.includes("/pages")) pageRequests.push({ url: response.url, status: response.status });
@@ -70,13 +75,14 @@ await send("Runtime.enable");
 await send("Network.enable");
 await send("Page.addScriptToEvaluateOnNewDocument", { source: "delete Object.groupBy; delete Map.groupBy;" });
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
-await send("Page.navigate", { url: "http://127.0.0.1:8080" });
+const origin = process.argv[7] ?? "http://127.0.0.1:7766";
+await send("Page.navigate", { url: origin });
 await waitFor("document.readyState === 'complete'");
 await evaluate("(async () => { localStorage.removeItem('lumos-reading-templates'); localStorage.removeItem('lumos-reading-settings'); await new Promise(resolve => { const request = indexedDB.deleteDatabase('lumos-fonts-v1'); request.onsuccess = request.onerror = request.onblocked = resolve; }); location.reload(); })()");
 await waitFor("document.querySelector('.series-book-card')");
 
 const cards = await evaluate("document.querySelectorAll('.book-card').length");
-const seriesUsesBookLayout = await evaluate("document.querySelector('.series-book-card')?.classList.contains('book-card') && !document.querySelector('.series-card')");
+const seriesUsesCardLayout = await evaluate("document.querySelector('.series-book-card')?.classList.contains('series-card') && document.querySelector('.series-card [aria-label$=\"收藏系列\"]')?.tagName === 'BUTTON'");
 const libraryGroups = await evaluate("[...document.querySelectorAll('.library-kind')].map(x => ({ text: x.textContent.trim(), icon: x.querySelector('svg')?.getAttribute('class') ?? '' }))");
 const categories = await evaluate("[...document.querySelectorAll('.nav-item.category')].map(x => x.textContent.trim())");
 await evaluate("[...document.querySelectorAll('.nav-item')].find(x => x.textContent.includes('最近阅读')).click()");
@@ -84,7 +90,7 @@ await waitFor("document.querySelector('.section-heading h2')?.textContent.includ
 const recent = await evaluate("document.querySelector('.section-heading h2').textContent");
 await evaluate("[...document.querySelectorAll('.nav-item')].find(x => x.textContent.trim() === '浏览全库').click()");
 await waitFor("document.querySelector('.series-book-card')");
-await evaluate("[...document.querySelectorAll('.series-book-card')].find(x => x.textContent.includes('難得拿到外掛')).click()");
+await evaluate("[...document.querySelectorAll('.series-book-card')].find(x => x.textContent.includes('難得拿到外掛'))?.querySelector('[aria-label=\"打开系列\"]')?.click() ?? [...document.querySelectorAll('.series-book-card')].find(x => x.textContent.includes('難得拿到外掛'))?.click()");
 await waitFor("document.querySelector('.volume-picker')");
 const pickerVolumes = await evaluate("document.querySelectorAll('.volume-choice').length");
 const lastReadMark = await evaluate("document.querySelector('.volume-choice .last-read')?.textContent ?? ''");
@@ -107,6 +113,7 @@ await waitFor("document.querySelector('.floating-reader-bar') && !document.query
 const readerMenu = await evaluate("({ library: Boolean(document.querySelector('[aria-label=\"返回书库\"]')), chapters: Boolean(document.querySelector('.chapter-panel')) })");
 await evaluate("document.querySelector('[aria-label=\"章节与卷册\"]').click()");
 await waitFor("document.querySelector('.chapter-panel')");
+const chapterTabs = await evaluate("[...document.querySelectorAll('.chapter-panel [role=\"tab\"]')].map(x => ({ label: x.textContent.trim(), selected: x.getAttribute('aria-selected') }))");
 const chapterLayout = await evaluate("(() => { const panel = document.querySelector('.chapter-panel'); const scroll = document.querySelector('.chapter-scroll'); const before = panel.getBoundingClientRect(); scroll.scrollTop = scroll.scrollHeight; const after = panel.getBoundingClientRect(); return { height: Math.round(before.height), stable: before.top === after.top && before.height === after.height, outerOverflow: getComputedStyle(panel).overflowY, innerOverflow: getComputedStyle(scroll).overflowY, overscroll: getComputedStyle(scroll).overscrollBehavior }; })()");
 const volumes = await evaluate("[...document.querySelectorAll('.chapter-panel section')].find(x => x.querySelector('small')?.textContent === '卷册')?.querySelectorAll('button').length ?? 0");
 const paging = await evaluate("document.querySelector('.chapter-pagination span').textContent");
@@ -208,15 +215,16 @@ const libraryScreenshot = await send("Page.captureScreenshot", { format: "png", 
 await writeFile(process.argv[3] ?? "/tmp/lumosreader-library-preview.png", Buffer.from(libraryScreenshot.data, "base64"));
 
 await send("Emulation.setDeviceMetricsOverride", { width: 758, height: 1024, deviceScaleFactor: 1, mobile: false });
-await send("Page.navigate", { url: "http://127.0.0.1:8080" });
+await send("Page.navigate", { url: origin });
 await waitFor("document.querySelector('.series-book-card')");
 await new Promise((resolve) => setTimeout(resolve, 350));
 const mobileManager = await evaluate("(() => { const trigger = document.querySelector('.mobile-account .account-trigger'); return Boolean(trigger && trigger.getBoundingClientRect().width); })()");
 const mobileScreenshot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
 await writeFile(process.argv[4] ?? "/tmp/lumosreader-mobile-preview.png", Buffer.from(mobileScreenshot.data, "base64"));
 
-if (!seriesUsesBookLayout || libraryGroups.length < 2 || libraryGroups[0].icon === libraryGroups[1].icon || categories.some((name) => name.includes("難得拿到外掛")) || pickerVolumes !== 2 || pickerLayout.columns !== 1 || pickerLayout.item < pickerLayout.grid - 10 || !pickerLayout.filename.includes("卷01") || pickerLayout.filename.includes(".epub") || pickerLayout.whiteSpace === "nowrap" || pickerLayout.overflow === "ellipsis" || !lastReadMark.includes("上次读到") || readerFullscreen.bar || readerFullscreen.body !== readerFullscreen.viewport || !readerExit || !readerMenu.library || readerMenu.chapters || pageButtons.count !== 2 || pageButtons.left !== "上一页" || pageButtons.right !== "下一页" || !fixedLayoutNative || pageRequests.length || volumes !== 2 || paging === "1 / 1" || !firstVolume.includes("卷01") || firstVolume.includes(".epub") || !reverseVolume.includes("卷02") || reverseVolume.includes(".epub") || !searchResult.includes("卷01") || !chapterLayout.stable || chapterLayout.outerOverflow !== "hidden" || chapterLayout.innerOverflow !== "auto" || chapterLayout.overscroll !== "none" || !settingsLayout.stable || settingsLayout.outerOverflow !== "hidden" || settingsLayout.innerOverflow !== "auto" || settingsLayout.overscroll !== "none" || settingsLayout.hasSystemTheme || colorInputs !== 2 || !fontControls.merged || fontControls.order.join() !== "书籍原字体,系统字体,宋体 / 衬线,黑体 / 无衬线" || !fontControls.remote || !fontProgress || !fontDownload.cached || fontDownload.selected !== "Geneva.ttf" || !fontDownload.rendered || !fontDownloads.some((download) => download.url.endsWith('/api/fonts/Geneva.ttf') && download.status === 200) || !fontEntry || !managerFonts.upload || !managerFonts.downloaded || !managerFonts.remote || managerFonts.pages < 2 || !managerFonts.nextPage || !themeEntry || !systemTheme || !mobileManager || !liveDirectories || !addShelf || shelfKinds.some((options) => !options.includes("图书") || !options.includes("漫画")) || !settings.includes("阅读方向") || !settings.includes("翻页动画") || !settings.includes("显示半透明翻页键") || !stats.includes("累计阅读") || !ranges.some((range) => range.cacheControl.includes("no-store")) || !mangaRTL || !groupByCompatibility || runtimeExceptions.length) {
-  throw new Error(`UI check failed: series=${seriesUsesBookLayout}, groups=${JSON.stringify(libraryGroups)}, picker=${pickerVolumes}/${lastReadMark}/${JSON.stringify(pickerLayout)}, reader=${JSON.stringify(readerFullscreen)}/${readerExit}/${JSON.stringify(readerMenu)}, panels=${JSON.stringify(chapterLayout)}/${JSON.stringify(settingsLayout)}, fonts=${JSON.stringify(fontControls)}/${fontProgress}/${JSON.stringify(fontDownload)}/${JSON.stringify(managerFonts)}, theme=${themeEntry}/${systemTheme}/${mobileManager}, categories=${categories}, buttons=${JSON.stringify(pageButtons)}, fixedLayout=${fixedLayoutNative}/${JSON.stringify(pageRequests)}, volumes=${volumes}, paging=${paging}, order=${firstVolume}/${reverseVolume}, search=${searchResult}, colors=${colorInputs}, directories=${liveDirectories}/${JSON.stringify(directoryTree)}, kinds=${JSON.stringify(shelfKinds)}, settings=${settings.length}, stats=${stats.length}, ranges=${JSON.stringify(ranges)}, mangaRTL=${mangaRTL}, groupBy=${groupByCompatibility}`);
+const alignedRange = rangeRequests.some(({ range }) => /bytes=0-524287/.test(range));
+if (!seriesUsesCardLayout || libraryGroups.length < 2 || libraryGroups[0].icon === libraryGroups[1].icon || categories.some((name) => name.includes("難得拿到外掛")) || pickerVolumes !== 2 || pickerLayout.columns !== 1 || pickerLayout.item < pickerLayout.grid - 10 || !pickerLayout.filename.includes("卷01") || pickerLayout.filename.includes(".epub") || pickerLayout.whiteSpace === "nowrap" || pickerLayout.overflow === "ellipsis" || !lastReadMark.includes("上次读到") || readerFullscreen.bar || readerFullscreen.body !== readerFullscreen.viewport || !readerExit || !readerMenu.library || readerMenu.chapters || pageButtons.count !== 2 || pageButtons.left !== "上一页" || pageButtons.right !== "下一页" || !fixedLayoutNative || pageRequests.length || volumes !== 2 || paging === "1 / 1" || !firstVolume.includes("卷01") || firstVolume.includes(".epub") || !reverseVolume.includes("卷02") || reverseVolume.includes(".epub") || !searchResult.includes("卷01") || chapterTabs.length !== 2 || chapterTabs.map((tab) => tab.label.replace(/\d+$/, "")).join(",") !== "卷册,目录" || chapterTabs.filter((tab) => tab.selected === "true").length !== 1 || !chapterLayout.stable || chapterLayout.outerOverflow !== "hidden" || chapterLayout.innerOverflow !== "auto" || chapterLayout.overscroll !== "none" || !settingsLayout.stable || settingsLayout.outerOverflow !== "hidden" || settingsLayout.innerOverflow !== "auto" || settingsLayout.overscroll !== "none" || settingsLayout.hasSystemTheme || colorInputs !== 2 || !fontControls.merged || fontControls.order.join() !== "书籍原字体,系统字体,宋体 / 衬线,黑体 / 无衬线" || !fontControls.remote || !fontProgress || !fontDownload.cached || fontDownload.selected !== "Geneva.ttf" || !fontDownload.rendered || !fontDownloads.some((download) => download.url.endsWith('/api/fonts/Geneva.ttf') && download.status === 200) || !fontEntry || !managerFonts.upload || !managerFonts.downloaded || !managerFonts.remote || managerFonts.pages < 2 || !managerFonts.nextPage || !themeEntry || !systemTheme || !mobileManager || !liveDirectories || !addShelf || shelfKinds.some((options) => !options.includes("图书") || !options.includes("漫画")) || !settings.includes("阅读方向") || !settings.includes("翻页动画") || !settings.includes("显示半透明翻页键") || !stats.includes("累计阅读") || !ranges.some((range) => range.cacheControl.includes("max-age=3600")) || !alignedRange || !mangaRTL || !groupByCompatibility || runtimeExceptions.length) {
+  throw new Error(`UI check failed: series=${seriesUsesCardLayout}, groups=${JSON.stringify(libraryGroups)}, picker=${pickerVolumes}/${lastReadMark}/${JSON.stringify(pickerLayout)}, reader=${JSON.stringify(readerFullscreen)}/${readerExit}/${JSON.stringify(readerMenu)}, tabs=${JSON.stringify(chapterTabs)}, panels=${JSON.stringify(chapterLayout)}/${JSON.stringify(settingsLayout)}, fonts=${JSON.stringify(fontControls)}/${fontProgress}/${JSON.stringify(fontDownload)}/${JSON.stringify(managerFonts)}, theme=${themeEntry}/${systemTheme}/${mobileManager}, categories=${categories}, buttons=${JSON.stringify(pageButtons)}, fixedLayout=${fixedLayoutNative}/${JSON.stringify(pageRequests)}, volumes=${volumes}, paging=${paging}, order=${firstVolume}/${reverseVolume}, search=${searchResult}, colors=${colorInputs}, directories=${liveDirectories}/${JSON.stringify(directoryTree)}, kinds=${JSON.stringify(shelfKinds)}, settings=${settings.length}, stats=${stats.length}, ranges=${JSON.stringify(ranges)}, rangeRequests=${JSON.stringify(rangeRequests)}, alignedRange=${alignedRange}, mangaRTL=${mangaRTL}, groupBy=${groupByCompatibility}`);
 }
-console.log(JSON.stringify({ cards, recent, seriesUsesBookLayout, libraryGroups, pickerVolumes, pickerLayout, lastReadMark, reader: { fullscreen: readerFullscreen, exit: readerExit, menu: readerMenu }, panels: { chapter: chapterLayout, settings: settingsLayout }, fonts: { controls: fontControls, progress: fontProgress, download: fontDownload, manager: managerFonts }, systemTheme, mobileManager, categories, pageButtons, fixedLayoutNative, pageRequests, volumes, paging, order: [firstVolume, reverseVolume], searchResult, colorInputs, liveDirectories, shelfKinds, directoryTree: true, rangeRequests: ranges.length, noStore: true, customTemplate: true, mangaRTL, groupByCompatibility, runtimeExceptions, stats: true }));
+console.log(JSON.stringify({ cards, recent, seriesUsesCardLayout, libraryGroups, pickerVolumes, pickerLayout, lastReadMark, reader: { fullscreen: readerFullscreen, exit: readerExit, menu: readerMenu }, tabs: chapterTabs, panels: { chapter: chapterLayout, settings: settingsLayout }, fonts: { controls: fontControls, progress: fontProgress, download: fontDownload, manager: managerFonts }, systemTheme, mobileManager, categories, pageButtons, fixedLayoutNative, pageRequests, volumes, paging, order: [firstVolume, reverseVolume], searchResult, colorInputs, liveDirectories, shelfKinds, directoryTree: true, rangeRequests, alignedRange, customTemplate: true, mangaRTL, groupByCompatibility, runtimeExceptions, stats: true }));
 socket.close();

@@ -118,6 +118,7 @@ export function PDFReader({ book, settings, onCenter, onControls, onProgress }: 
   const renderTask = useRef<{ cancel: () => void } | undefined>(undefined);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(0);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [failure, setFailure] = useState("");
   const turn = useCallback((delta: number) => setPage((current) => Math.max(0, Math.min(count - 1, current + delta))), [count]);
 
@@ -149,16 +150,26 @@ export function PDFReader({ book, settings, onCenter, onControls, onProgress }: 
   }, [book]);
 
   useEffect(() => {
+    const root = stage.current;
+    if (!root || !count) return;
+    const measure = () => setStageSize({ width: root.clientWidth, height: root.clientHeight });
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    measure();
+    return () => observer.disconnect();
+  }, [count]);
+
+  useEffect(() => {
     const pdf = documentRef.current;
     const target = canvas.current;
     const root = stage.current;
-    if (!pdf || !target || !root || !count) return;
+    if (!pdf || !target || !root || !count || !stageSize.width || !stageSize.height) return;
     let active = true;
     void pdf.getPage(page + 1).then((pdfPage) => {
       if (!active) return;
       const initial = pdfPage.getViewport({ scale: 1 });
       const pixelRatio = Math.min(2, window.devicePixelRatio || 1);
-      const viewport = pdfPage.getViewport({ scale: Math.min(root.clientWidth / initial.width, root.clientHeight / initial.height) * pixelRatio });
+      const viewport = pdfPage.getViewport({ scale: Math.min(stageSize.width / initial.width, stageSize.height / initial.height) * pixelRatio });
       target.width = Math.ceil(viewport.width);
       target.height = Math.ceil(viewport.height);
       target.style.width = `${viewport.width / pixelRatio}px`;
@@ -175,7 +186,7 @@ export function PDFReader({ book, settings, onCenter, onControls, onProgress }: 
     onProgress(position);
     const timer = window.setTimeout(() => saveProgress(book.id, position, String(page)), 250);
     return () => { active = false; window.clearTimeout(timer); renderTask.current?.cancel(); };
-  }, [book.id, count, onProgress, page]);
+  }, [book.id, count, onProgress, page, stageSize]);
 
   useEffect(() => {
     onControls({ previous: () => turn(-1), next: () => turn(1), seek: (value) => setPage(Math.round(value * Math.max(0, count - 1))), location: count ? `第 ${page + 1} / ${count} 页` : undefined });

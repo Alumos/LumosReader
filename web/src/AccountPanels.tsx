@@ -1,20 +1,28 @@
-import { BarChart3, CaseUpper, ChevronDown, ChevronRight, Folder, HardDrive, LoaderCircle, Palette, Plus, RefreshCw, Settings, Trash2, UserRound, X } from "lucide-react";
+import { BarChart3, CaseUpper, ChevronDown, ChevronRight, Folder, HardDrive, LoaderCircle, LogOut, Palette, Plus, RefreshCw, Settings, Trash2, UserRound, X } from "lucide-react";
 import { CSSProperties, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { FontLibrary } from "./Fonts";
-import { Bookshelf, ReadingStats, ServerInfo, api } from "./model";
+import { Bookshelf, ReadingStats, ScanStatus, ServerInfo, api } from "./model";
 import { AppTheme, selectPalette, themePalettes } from "./theme";
 
 export type AccountPanel = "theme" | "fonts" | "stats" | "server" | "shelves";
 
-export function AccountMenu({ onOpen }: { onOpen: (panel: AccountPanel) => void }) {
+export function AccountMenu({ onOpen, onLogout }: { onOpen: (panel: AccountPanel) => void; onLogout?: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
+  const openPanel = (panel: AccountPanel) => { setOpen(false); onOpen(panel); };
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
   return <div className="account-menu">
     {open && <div className="account-popover">
-      <button onClick={() => onOpen("theme")}><Palette size={16} />界面主题</button>
-      <button onClick={() => onOpen("fonts")}><CaseUpper size={16} />字体库</button>
-      <button onClick={() => onOpen("stats")}><BarChart3 size={16} />阅读数据</button>
-      <button onClick={() => onOpen("server")}><HardDrive size={16} />后端连接</button>
-      <button onClick={() => onOpen("shelves")}><Settings size={16} />书架设置</button>
+      <button onClick={() => openPanel("theme")}><Palette size={16} />界面主题</button>
+      <button onClick={() => openPanel("fonts")}><CaseUpper size={16} />字体库</button>
+      <button onClick={() => openPanel("stats")}><BarChart3 size={16} />阅读数据</button>
+      <button onClick={() => openPanel("server")}><HardDrive size={16} />后端连接</button>
+      <button onClick={() => openPanel("shelves")}><Settings size={16} />书架设置</button>
+      {onLogout && <button onClick={() => { setOpen(false); void onLogout(); }}><LogOut size={16} />退出登录</button>}
     </div>}
     <button className="account-trigger" aria-expanded={open} onClick={() => setOpen((value) => !value)}><span><UserRound size={18} /></span><div><strong>Alumos</strong><small>书库管理员</small></div><ChevronDown size={15} /></button>
   </div>;
@@ -48,7 +56,10 @@ function ThemeSettings({ theme, onTheme }: { theme: AppTheme; onTheme: (theme: A
 
 function StatsPanel() {
   const [stats, setStats] = useState<ReadingStats>();
-  useEffect(() => { api<ReadingStats>("/api/stats").then(setStats); }, []);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => { setStats(undefined); api<ReadingStats>("/api/stats").then(setStats).catch((reason) => setError(reason instanceof Error ? reason.message : "无法加载阅读数据")); }, [retry]);
+  if (error) return <div className="panel-error"><p>{error}</p><button className="button secondary" onClick={() => { setError(""); setRetry((value) => value + 1); }}>重新加载</button></div>;
   if (!stats) return <div className="panel-loading"><LoaderCircle className="spin" />正在统计…</div>;
   const maximum = Math.max(1, ...(stats.days ?? []).map((day) => day.seconds));
   return <div className="stats-panel">
@@ -74,24 +85,34 @@ function ShelvesPanel({ onSaved, onClose }: { onSaved: () => Promise<void>; onCl
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState<number>();
+  const [scan, setScan] = useState<ScanStatus>();
   const refreshDirectories = useCallback(() => api<{ directories: string[] }>("/api/shelves").then((result) => setDirectories(result.directories)), []);
+  const refreshScan = useCallback(() => api<ScanStatus>("/api/scan").then(setScan), []);
   useEffect(() => {
     let active = true;
-    api<{ shelves: Bookshelf[] | null; directories: string[]; automatic: boolean }>("/api/shelves").then((result) => {
+    Promise.all([
+      api<{ shelves: Bookshelf[] | null; directories: string[]; automatic: boolean }>("/api/shelves"),
+      refreshScan(),
+    ]).then(([result]) => {
       if (!active) return;
       setShelves(result.shelves ?? []); setDirectories(result.directories); setAutomatic(result.automatic);
     }).catch((reason) => setError(reason.message)).finally(() => setBusy(false));
     const refresh = () => refreshDirectories().catch(() => undefined);
-    const timer = window.setInterval(refresh, 15000);
     window.addEventListener("focus", refresh);
-    return () => { active = false; window.clearInterval(timer); window.removeEventListener("focus", refresh); };
-  }, [refreshDirectories]);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [refreshDirectories, refreshScan]);
+  useEffect(() => {
+    if (scan?.status !== "running") return;
+    const timer = window.setInterval(() => refreshScan().catch(() => undefined), 5000);
+    return () => window.clearInterval(timer);
+  }, [refreshScan, scan?.status]);
   const save = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError("");
     try { await api("/api/shelves", { method: "PUT", body: JSON.stringify({ shelves }) }); await onSaved(); onClose(); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); setBusy(false); }
   };
   return <form className="shelves-panel" onSubmit={save}>
+    {scan && <div className={`scan-status ${scan.status}`}><div><strong>{scanLabel(scan.status)}</strong><small>{scan.status === "running" ? "书库正在扫描，完成后会自动刷新状态。" : scan.error ? scan.error : scan.finished_at ? `最近完成于 ${formatTime(scan.finished_at)} · ${scan.count} 本 · ${scan.elapsed_ms} ms` : "尚未执行扫描"}</small></div><button type="button" aria-label="刷新扫描状态" onClick={() => refreshScan().catch((reason) => setError(reason.message))}><RefreshCw size={14} /></button></div>}
     <div className="directory-status"><p>{automatic && !shelves.length ? "当前按挂载目录自动生成书架。添加配置后，只扫描指定目录。" : `目录相对于只读挂载的书库根目录，已发现 ${directories.length} 个。`}</p><button type="button" onClick={() => refreshDirectories().catch((reason) => setError(reason.message))}><RefreshCw size={14} />刷新目录</button></div>
     <div className="shelf-settings-list">{shelves.map((shelf, index) => <div key={index} className="shelf-setting">
       <label>书架名称<input value={shelf.name} maxLength={64} onChange={(event) => setShelves((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item))} placeholder="例如：漫画" /></label>
@@ -132,6 +153,17 @@ function directoryParents(path: string) {
   const parents: string[] = [];
   for (let parent = directoryParent(path); parent; parent = directoryParent(parent)) parents.unshift(parent);
   return parents;
+}
+
+function scanLabel(status: ScanStatus["status"]) {
+  if (status === "running") return "正在扫描书库";
+  if (status === "error") return "上次扫描失败";
+  if (status === "success") return "扫描完成";
+  return "等待扫描";
+}
+
+function formatTime(value: string) {
+  return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format(new Date(value));
 }
 
 function formatDuration(seconds: number) {

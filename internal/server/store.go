@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -13,6 +14,11 @@ type Progress struct {
 	Position  float64   `json:"position"`
 	Locator   string    `json:"locator,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+type BookMetadata struct {
+	Favorite bool     `json:"favorite"`
+	Tags     []string `json:"tags"`
 }
 
 type Bookshelf struct {
@@ -48,6 +54,7 @@ func openStore(path string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// ponytail: one connection avoids SQLite write contention; raise it only after API throughput needs measurement.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS progress (
 		book_id TEXT PRIMARY KEY,
@@ -66,7 +73,13 @@ func openStore(path string) (*store, error) {
 		day TEXT NOT NULL,
 		seconds INTEGER NOT NULL,
 		PRIMARY KEY (book_id, day)
-	)`); err != nil {
+	);
+	CREATE TABLE IF NOT EXISTS book_metadata (
+		book_id TEXT PRIMARY KEY,
+		favorite INTEGER NOT NULL DEFAULT 0,
+		tags TEXT NOT NULL DEFAULT '[]'
+	);
+	CREATE INDEX IF NOT EXISTS reading_time_day_idx ON reading_time(day)`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -117,6 +130,82 @@ func (s *store) SaveProgress(progress Progress) error {
 	_, err := s.db.Exec(`INSERT INTO progress (book_id, position, locator, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(book_id) DO UPDATE SET position = excluded.position, locator = excluded.locator, updated_at = excluded.updated_at`,
 		progress.BookID, progress.Position, progress.Locator, progress.UpdatedAt.Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *store) Metadata(bookID string) (BookMetadata, bool, error) {
+	var metadata BookMetadata
+	var favorite int
+	var tags string
+	if err := s.db.QueryRow(`SELECT favorite, tags FROM book_metadata WHERE book_id = ?`, bookID).Scan(&favorite, &tags); err == sql.ErrNoRows {
+		return BookMetadata{}, false, nil
+	} else if err != nil {
+		return BookMetadata{}, false, err
+	}
+	if err := json.Unmarshal([]byte(tags), &metadata.Tags); err != nil {
+		return BookMetadata{}, false, fmt.Errorf("parse book metadata tags: %w", err)
+	}
+	metadata.Favorite = favorite != 0
+	return metadata, true, nil
+}
+
+func (s *store) AllMetadata() (map[string]BookMetadata, error) {
+	rows, err := s.db.Query(`SELECT book_id, favorite, tags FROM book_metadata`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	metadata := make(map[string]BookMetadata)
+	for rows.Next() {
+		var bookID, tags string
+		var favorite int
+		if err := rows.Scan(&bookID, &favorite, &tags); err != nil {
+			return nil, err
+		}
+		var values []string
+		if err := json.Unmarshal([]byte(tags), &values); err != nil {
+			return nil, fmt.Errorf("parse book metadata tags: %w", err)
+		}
+		metadata[bookID] = BookMetadata{Favorite: favorite != 0, Tags: values}
+	}
+	return metadata, rows.Err()
+}
+
+func (s *store) AllReadingSeconds() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT book_id, COALESCE(SUM(seconds), 0) FROM reading_time GROUP BY book_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seconds := make(map[string]int)
+	for rows.Next() {
+		var bookID string
+		var total int
+		if err := rows.Scan(&bookID, &total); err != nil {
+			return nil, err
+		}
+		seconds[bookID] = total
+	}
+	return seconds, rows.Err()
+}
+
+func (s *store) ReadingSeconds(bookID string) (int, error) {
+	var seconds int
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(seconds), 0) FROM reading_time WHERE book_id = ?`, bookID).Scan(&seconds)
+	return seconds, err
+}
+
+func (s *store) SaveMetadata(bookID string, metadata BookMetadata) error {
+	tags, err := json.Marshal(metadata.Tags)
+	if err != nil {
+		return err
+	}
+	favorite := 0
+	if metadata.Favorite {
+		favorite = 1
+	}
+	_, err = s.db.Exec(`INSERT INTO book_metadata (book_id, favorite, tags) VALUES (?, ?, ?)
+		ON CONFLICT(book_id) DO UPDATE SET favorite = excluded.favorite, tags = excluded.tags`, bookID, favorite, string(tags))
 	return err
 }
 

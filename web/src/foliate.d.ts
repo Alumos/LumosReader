@@ -2,6 +2,7 @@ declare module "foliate-js/view.js" {
   export function makeBook(file: unknown): Promise<{
     getCover?: () => Promise<Blob | null>;
     dir?: "ltr" | "rtl";
+    destroy?: () => void;
   }>;
 }
 

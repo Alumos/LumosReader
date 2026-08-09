@@ -14,8 +14,6 @@ const builtInFonts: { id: FontChoice["font"]; name: string; detail: string }[] =
   { id: "sans", name: "黑体 / 无衬线", detail: "清晰简洁" },
 ];
 
-const fontURL = (name: string) => `/api/fonts/${encodeURIComponent(name)}`;
-
 const openFonts = () => new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open(databaseName, 1);
   request.onupgradeneeded = () => request.result.createObjectStore(fontStore);

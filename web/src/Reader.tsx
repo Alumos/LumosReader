@@ -16,6 +16,7 @@ const nextPageKeys = new Set(["ArrowRight", "AudioVolumeDown", "VolumeDown"]);
 type ChromeItem =
   | { kind: "volume"; book: Book; label: string; number: number }
   | { kind: "chapter"; chapter: Chapter; label: string; number: number };
+type ChapterTab = "volumes" | "chapters";
 
 export function Reader({ book, collection, onBook, onClose }: { book: Book; collection: Book[]; onBook: (book: Book) => void; onClose: () => void }) {
   const [progress, setProgress] = useState(book.progress);
@@ -91,28 +92,39 @@ function ReaderChrome({ book, collection, progress, controls, onBook, onSettings
   const [descending, setDescending] = useState(false);
   const [page, setPage] = useState(0);
   const [chaptersOpen, setChaptersOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ChapterTab>(collection.length > 1 ? "volumes" : "chapters");
   const volumes = collection.length > 1 ? [...collection].sort((a, b) => a.file_name.localeCompare(b.file_name, undefined, { numeric: true })) : [];
   const chapters = controls?.chapters ?? [];
   const normalized = query.trim().toLocaleLowerCase();
   const filter = (item: ChromeItem) => !normalized || item.label.toLocaleLowerCase().includes(normalized);
   const volumeItems = volumes.map<ChromeItem>((volume, index) => ({ kind: "volume", book: volume, label: fileStem(volume.file_name), number: index + 1 })).filter(filter);
   const chapterItems = chapters.map<ChromeItem>((chapter, index) => ({ kind: "chapter", chapter, label: chapter.label, number: index + 1 })).filter(filter);
-  const items = descending ? [...volumeItems].reverse().concat([...chapterItems].reverse()) : volumeItems.concat(chapterItems);
+  const tabs = [
+    ...(volumes.length ? [{ id: "volumes" as const, label: "卷册", count: volumes.length }] : []),
+    ...(chapters.length ? [{ id: "chapters" as const, label: "目录", count: chapters.length }] : []),
+  ];
+  const selectedTab: ChapterTab = tabs.some((tab) => tab.id === activeTab) ? activeTab : tabs[0]?.id ?? activeTab;
+  const activeItems = selectedTab === "volumes" ? volumeItems : chapterItems;
+  const items = descending ? [...activeItems].reverse() : activeItems;
   const pageCount = Math.max(1, Math.ceil(items.length / 20));
   const currentPage = Math.min(page, pageCount - 1);
   const shown = items.slice(currentPage * 20, currentPage * 20 + 20);
   const locateCurrent = () => {
     const index = chapters.findIndex((chapter) => chapter.href === controls?.currentChapter);
     if (index < 0) return;
-    setQuery(""); setDescending(false); setPage(Math.floor((volumes.length + index) / 20));
+    setActiveTab("chapters"); setQuery(""); setDescending(false); setPage(Math.floor(index / 20));
   };
   return <div className="reader-chrome">
     {chaptersOpen && (volumes.length > 0 || chapters.length > 0) && <aside className="chapter-panel">
       <header><ListTree size={17} /><strong>章节与卷册</strong><button aria-label="收起" onClick={() => setChaptersOpen(false)}><X size={16} /></button></header>
       <div className="chapter-tools"><input type="search" aria-label="搜索章节或卷册" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} placeholder="搜索章节或卷册" /><button aria-label="定位当前章节" disabled={!controls?.currentChapter} onClick={locateCurrent}><LocateFixed size={13} />定位</button><button aria-label="切换排列顺序" onClick={() => { setDescending((value) => !value); setPage(0); }}>{descending ? "倒序" : "顺序"}</button></div>
+      <div className="chapter-tabs" role="tablist" aria-label="章节与卷册分类">
+        {tabs.map((tab) => <button key={tab.id} role="tab" aria-selected={selectedTab === tab.id} aria-controls={`reader-${tab.id}`} onClick={() => { setActiveTab(tab.id); setQuery(""); setPage(0); }}>{tab.label}<small>{tab.count}</small></button>)}
+      </div>
       <div className="chapter-scroll">
-        {shown.some((item) => item.kind === "volume") && <section className="chapter-list"><small>卷册</small>{shown.map((item) => item.kind === "volume" && <button key={item.book.id} className={item.book.id === book.id ? "active" : ""} onClick={() => onBook(item.book)}><span>{item.number}</span>{item.label}</button>)}</section>}
-        {shown.some((item) => item.kind === "chapter") && <section className="chapter-list"><small>目录</small>{shown.map((item) => item.kind === "chapter" && <button key={`${item.chapter.href}-${item.number}`} className={item.chapter.href === controls?.currentChapter ? "active" : ""} style={{ "--level": item.chapter.level } as CSSProperties} onClick={() => controls?.goToChapter?.(item.chapter.href)}><span>{item.number}</span>{item.label}</button>)}</section>}
+        {shown.length > 0 && <section id={`reader-${selectedTab}`} className="chapter-list" role="tabpanel"><small>{selectedTab === "volumes" ? "卷册" : "目录"}</small>{shown.map((item) => item.kind === "volume"
+          ? <button key={item.book.id} className={item.book.id === book.id ? "active" : ""} onClick={() => onBook(item.book)}><span>{item.number}</span>{item.label}</button>
+          : <button key={`${item.chapter.href}-${item.number}`} className={item.chapter.href === controls?.currentChapter ? "active" : ""} style={{ "--level": item.chapter.level } as CSSProperties} onClick={() => controls?.goToChapter?.(item.chapter.href)}><span>{item.number}</span>{item.label}</button>)}</section>}
         {!shown.length && <p className="chapter-empty">没有匹配的章节或卷册</p>}
       </div>
       <footer className="chapter-pagination"><button aria-label="上一页目录" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}><ChevronLeft size={16} /></button><span>{currentPage + 1} / {pageCount}</span><button aria-label="下一页目录" disabled={currentPage + 1 === pageCount} onClick={() => setPage(currentPage + 1)}><ChevronRight size={16} /></button></footer>

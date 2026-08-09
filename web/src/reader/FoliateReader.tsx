@@ -24,6 +24,7 @@ export function FoliateReader({ book, settings, customFontURL, onCenter, onContr
   const [failure, setFailure] = useState("");
 
   useEffect(() => {
+    lastLocation.current = undefined;
     setStatus("loading");
     setFailure("");
     setChapters([]);
@@ -37,6 +38,7 @@ export function FoliateReader({ book, settings, customFontURL, onCenter, onContr
     let initializationTimer = 0;
     let stage = "载入排版脚本";
     let element: FoliateViewElement | undefined;
+    let parsedBook: { destroy?: () => void } | undefined;
     let pendingProgress: { position: number; locator: string } | undefined;
     const preloaded = new Set<number>();
 
@@ -95,6 +97,11 @@ export function FoliateReader({ book, settings, customFontURL, onCenter, onContr
       }) as EventListener);
       stage = "解析书籍";
       const parsed = await makeBook(new RemoteFile(contentURL(book), `${book.title}.${book.format}`, book.size, bookMIME(book.format)));
+      if (!active) {
+        parsed.destroy?.();
+        return;
+      }
+      parsedBook = parsed;
       if (book.fixed_layout && settings.readingDirection !== "auto") parsed.dir = settings.readingDirection;
       stage = "创建阅读页面";
       await element.open(parsed);
@@ -128,6 +135,7 @@ export function FoliateReader({ book, settings, customFontURL, onCenter, onContr
       persist(true);
       for (const index of preloaded) element?.book?.sections?.[index]?.unload?.();
       element?.close();
+      parsedBook?.destroy?.();
       element?.remove();
       view.current = undefined;
     };

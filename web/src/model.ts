@@ -24,6 +24,9 @@ export type Book = {
   progress: number;
   locator?: string;
   progress_time?: string;
+  favorite: boolean;
+  tags?: string[];
+  reading_seconds?: number;
   cover_url?: string;
 };
 
@@ -39,6 +42,15 @@ export type ReadingStats = {
   books: { book_id: string; title?: string; seconds: number }[] | null;
 };
 
+export type ScanStatus = {
+  status: "idle" | "running" | "success" | "error";
+  started_at?: string;
+  finished_at?: string;
+  count: number;
+  elapsed_ms: number;
+  error?: string;
+};
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const jsonBody = init?.body && !(init.body instanceof FormData);
   const response = await fetch(path, {
@@ -46,6 +58,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: jsonBody ? { "Content-Type": "application/json", ...init?.headers } : init?.headers,
   });
+  if (response.status === 401) window.dispatchEvent(new Event("lumos:unauthorized"));
   if (!response.ok) {
     const body = await response.json().catch(() => ({ error: "请求失败" }));
     throw new Error(body.error ?? "请求失败");
@@ -55,26 +68,34 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 class RemoteSlice {
   constructor(
-    private readonly url: string,
+    private readonly file: RemoteFile,
     private readonly start: number,
     readonly size: number,
     readonly type: string,
   ) {}
 
   async arrayBuffer() {
-    if (this.size <= 0) return new ArrayBuffer(0);
-    const response = await fetch(this.url, {
-      credentials: "same-origin",
-      headers: { Range: `bytes=${this.start}-${this.start + this.size - 1}` },
-    });
-    if (response.status !== 206 && !response.ok) throw new Error(`读取书籍失败：${response.status}`);
-    const buffer = await response.arrayBuffer();
-    return response.status === 206 ? buffer : buffer.slice(this.start, this.start + this.size);
+    return this.file.readRange(this.start, this.size);
   }
 
   async text() {
     return new TextDecoder().decode(await this.arrayBuffer());
   }
+}
+
+const remoteBlockSize = 512 * 1024;
+const remoteBlockLimit = 32;
+const remoteBlockCaches = new Map<string, Map<number, Promise<ArrayBuffer>>>();
+
+async function fetchRemoteRange(url: string, start: number, size: number) {
+  const response = await fetch(url, {
+    credentials: "same-origin",
+    headers: { Range: `bytes=${start}-${start + size - 1}` },
+  });
+  if (response.status === 401) window.dispatchEvent(new Event("lumos:unauthorized"));
+  if (response.status !== 206 && !response.ok) throw new Error(`读取书籍失败：${response.status}`);
+  const buffer = await response.arrayBuffer();
+  return response.status === 206 ? buffer : buffer.slice(start, start + size);
 }
 
 // File-compatible ranges let foliate-js read archives and Kindle files without downloading them whole.
@@ -91,11 +112,57 @@ export class RemoteFile {
   slice(start = 0, end = this.size, type = this.type) {
     const from = Math.max(0, Math.min(this.size, start < 0 ? this.size + start : start));
     const to = Math.max(from, Math.min(this.size, end < 0 ? this.size + end : end));
-    return new RemoteSlice(this.url, from, to - from, type);
+    return new RemoteSlice(this, from, to - from, type);
   }
 
   arrayBuffer() {
     return this.slice().arrayBuffer();
+  }
+
+  async readRange(start: number, size: number) {
+    const from = Math.max(0, Math.min(this.size, start));
+    const length = Math.max(0, Math.min(size, this.size - from));
+    if (!length) return new ArrayBuffer(0);
+    if (from === 0 && length === this.size) return fetchRemoteRange(this.url, from, length);
+
+    const first = Math.floor(from / remoteBlockSize) * remoteBlockSize;
+    const last = Math.floor((from + length - 1) / remoteBlockSize) * remoteBlockSize;
+    const cacheKey = `${this.url}:${this.size}`;
+    let cache = remoteBlockCaches.get(cacheKey);
+    if (!cache) {
+      cache = new Map();
+      remoteBlockCaches.set(cacheKey, cache);
+    }
+    const blocks: Promise<ArrayBuffer>[] = [];
+    for (let offset = first; offset <= last; offset += remoteBlockSize) {
+      let block = cache.get(offset);
+      if (!block) {
+        if (cache.size >= remoteBlockLimit) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        block = fetchRemoteRange(this.url, offset, Math.min(remoteBlockSize, this.size - offset));
+        cache.set(offset, block);
+        block.catch(() => {
+          if (cache?.get(offset) === block) cache.delete(offset);
+          if (!cache?.size) remoteBlockCaches.delete(cacheKey);
+        });
+      } else {
+        cache.delete(offset);
+        cache.set(offset, block);
+      }
+      blocks.push(block);
+    }
+    const result = new Uint8Array(length);
+    const loaded = await Promise.all(blocks);
+    let target = 0;
+    for (let index = 0; index < loaded.length; index++) {
+      const sourceStart = index === 0 ? from - first : 0;
+      const count = Math.min(loaded[index].byteLength - sourceStart, length - target);
+      result.set(new Uint8Array(loaded[index], sourceStart, count), target);
+      target += count;
+    }
+    return result.buffer;
   }
 }
 

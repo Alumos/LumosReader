@@ -3,6 +3,8 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -82,6 +85,80 @@ func TestProgressRoundTrip(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestBookMetadataRoundTrip(t *testing.T) {
+	store, err := openStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	want := BookMetadata{Favorite: true, Tags: []string{"科幻", "待读"}}
+	if err := store.SaveMetadata("book", want); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := store.Metadata("book")
+	if err != nil || !found || !slices.Equal(got.Tags, want.Tags) || got.Favorite != want.Favorite {
+		t.Fatalf("got %#v found=%v err=%v", got, found, err)
+	}
+}
+
+func TestDecodeJSONRejectsTrailingValue(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"seconds":1}{"seconds":2}`))
+	var target struct {
+		Seconds int `json:"seconds"`
+	}
+	if err := decodeJSON(request, &target); err == nil {
+		t.Fatal("trailing JSON must be rejected")
+	}
+}
+
+func TestScanStatus(t *testing.T) {
+	root := t.TempDir()
+	a := newApp(config{libraryDir: root}, nil, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}})
+	request := httptest.NewRequest(http.MethodGet, "/api/scan", nil)
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"idle"`) {
+		t.Fatalf("unexpected scan status: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestBookMetadataAPI(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "book.txt"), []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(config{libraryDir: root}, store, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}})
+	if _, err := a.scan(); err != nil {
+		t.Fatal(err)
+	}
+	book := a.library.List()[0]
+	update := httptest.NewRequest(http.MethodPut, "/api/books/"+book.ID+"/metadata", strings.NewReader(`{"favorite":true,"tags":[" 科幻 ","科幻","待读"]}`))
+	update.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, update)
+	if response.Code != http.StatusOK {
+		t.Fatalf("metadata update status %d: %s", response.Code, response.Body.String())
+	}
+	read := httptest.NewRequest(http.MethodGet, "/api/books/"+book.ID, nil)
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, read)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"favorite":true`) || !strings.Contains(response.Body.String(), `"tags":["科幻","待读"]`) {
+		t.Fatalf("metadata was not returned: %d %s", response.Code, response.Body.String())
+	}
+	invalid := httptest.NewRequest(http.MethodPut, "/api/books/"+book.ID+"/metadata", strings.NewReader(`{"favorite":false,"tags":["`+strings.Repeat("x", 65)+`"]}`))
+	invalid.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, invalid)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("overlong tag status %d: %s", response.Code, response.Body.String())
 	}
 }
 
@@ -183,6 +260,38 @@ func TestFixedLayoutEPUBMetadata(t *testing.T) {
 	}
 }
 
+func TestAutomaticShelfKindUsesFixedLayout(t *testing.T) {
+	root := t.TempDir()
+	directory := filepath.Join(root, "novels")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	filename := filepath.Join(directory, "volume.epub")
+	file, err := os.Create(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := zip.NewWriter(file)
+	if err := archive.AddFS(os.DirFS("testdata/fixed-layout-epub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	library := newLibrary(root)
+	if _, err := library.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	book := library.List()[0]
+	if book.ShelfKind != "comic" {
+		t.Fatalf("fixed-layout EPUB should be comic in auto mode: %#v", book)
+	}
+}
+
 func TestComicEPUBMetadata(t *testing.T) {
 	root := t.TempDir()
 	directory := filepath.Join(root, "冒險", "系列")
@@ -267,8 +376,29 @@ func TestContentRangeAndSecurityHeaders(t *testing.T) {
 	if csp := response.Header().Get("Content-Security-Policy"); response.Header().Get("Content-Range") != "bytes 2-5/10" || !strings.Contains(csp, "connect-src 'self' blob:") || !strings.Contains(csp, "frame-ancestors 'self'") {
 		t.Fatalf("missing range or security headers: %v", response.Header())
 	}
-	if response.Header().Get("Cache-Control") != "private, no-store" {
-		t.Fatalf("book content must not be cached: %v", response.Header())
+	if response.Header().Get("Cache-Control") != "private, max-age=3600" {
+		t.Fatalf("book content should use a short private cache: %v", response.Header())
+	}
+}
+
+func TestJSONResponsesUseGzipWhenAccepted(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/api/server", nil)
+	request.Header.Set("Accept-Encoding", "gzip")
+	response := httptest.NewRecorder()
+	(&app{}).routes().ServeHTTP(response, request)
+	if response.Header().Get("Content-Encoding") != "gzip" || response.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("expected gzip response: %v", response.Header())
+	}
+	reader, err := gzip.NewReader(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decompressed, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(decompressed), `"api_version":4`) {
+		t.Fatalf("unexpected gzip body: %s", decompressed)
 	}
 }
 
