@@ -4,6 +4,8 @@
 
 [![Build image](https://github.com/Alumos/LumosReader/actions/workflows/image.yml/badge.svg)](https://github.com/Alumos/LumosReader/actions/workflows/image.yml)
 
+[版本更新日志](CHANGELOG.md)
+
 ![微光阅书库](docs/preview.png)
 
 ## 核心特性
