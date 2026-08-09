@@ -2,11 +2,15 @@ package xyz.alumos.lumosreader
 
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import java.io.File
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import android.os.SystemClock
 import android.util.Log
@@ -14,30 +18,77 @@ import android.util.Log
 data class LocalFont(val name: String, val size: Long, val uri: Uri)
 
 class FontStorage(private val context: Context) {
+    private val resolver = context.contentResolver
+    private val prefs = context.getSharedPreferences("lumos_fonts", Context.MODE_PRIVATE)
     private val legacyDirectory = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LumosReader/Fonts")
 
-    fun list(): List<LocalFont> = if (Build.VERSION.SDK_INT >= 29) {
+    fun list(): List<LocalFont> {
+        val fonts = linkedMapOf<String, LocalFont>()
+        fun add(font: LocalFont) { if (!fonts.containsKey(fontKey(font.name))) fonts[fontKey(font.name)] = font }
+        queryTree(directoryUri()).forEach(::add)
+        queryMediaStore().forEach(::add)
+        legacyDirectory.listFiles()
+            ?.filter { it.isFile && isFontFile(it.name) }
+            ?.forEach { add(LocalFont(it.name, it.length(), Uri.fromFile(it))) }
+        return fonts.values.sortedBy { fontKey(it.name) }
+    }
+
+    fun directoryUri(): Uri? = prefs.getString(DIRECTORY_URI, null)?.let(Uri::parse)
+
+    fun pickerUri(): Uri? = directoryUri() ?: runCatching {
+        DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Download/LumosReader/Fonts")
+    }.getOrNull()
+
+    fun hasDirectoryAccess() = directoryUri()?.let { uri ->
+        resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+    } == true
+
+    fun grantDirectory(uri: Uri): Boolean {
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val granted = runCatching { resolver.takePersistableUriPermission(uri, read or write); true }
+            .getOrElse { runCatching { resolver.takePersistableUriPermission(uri, read); true }.getOrDefault(false) }
+        if (granted) prefs.edit().putString(DIRECTORY_URI, uri.toString()).apply()
+        return granted
+    }
+
+    private fun queryTree(tree: Uri?): List<LocalFont> = tree?.let { uri -> runCatching {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+        resolver.query(
+            children,
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE),
+            null,
+            null,
+            "${DocumentsContract.Document.COLUMN_DISPLAY_NAME} COLLATE NOCASE",
+        )?.use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(1) ?: continue
+                    if (!isFontFile(name)) continue
+                    val size = if (cursor.isNull(2)) 0L else cursor.getLong(2)
+                    add(LocalFont(name, size, DocumentsContract.buildDocumentUriUsingTree(uri, cursor.getString(0))))
+                }
+            }
+        }.orEmpty()
+    }.getOrDefault(emptyList()) }.orEmpty()
+
+    private fun queryMediaStore(): List<LocalFont> = if (Build.VERSION.SDK_INT >= 29) runCatching {
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        context.contentResolver.query(
+        resolver.query(
             collection,
-            arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.SIZE, MediaStore.Downloads.RELATIVE_PATH),
-            "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
-            arrayOf("%LumosReader/Fonts/%"),
+            arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.SIZE),
+            "${MediaStore.Downloads.RELATIVE_PATH} = ?",
+            arrayOf(RELATIVE_PATH),
             "${MediaStore.Downloads.DISPLAY_NAME} COLLATE NOCASE",
         )?.use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(1) ?: continue
-                    val path = cursor.getString(3).orEmpty().replace('\\', '/').trim('/')
-                    if (path.endsWith("LumosReader/Fonts", ignoreCase = true) && name.substringAfterLast('.', "").lowercase() in EXTENSIONS) {
-                        add(LocalFont(name, cursor.getLong(2), ContentUris.withAppendedId(collection, cursor.getLong(0))))
-                    }
+                    if (isFontFile(name)) add(LocalFont(name, cursor.getLong(2), ContentUris.withAppendedId(collection, cursor.getLong(0))))
                 }
             }
-        }.orEmpty().distinctBy { it.name.lowercase() }
-    } else {
-        legacyDirectory.listFiles()?.filter { it.isFile && it.extension.lowercase() in EXTENSIONS }?.map { LocalFont(it.name, it.length(), Uri.fromFile(it)) }?.distinctBy { it.name.lowercase() }.orEmpty()
-    }
+        }.orEmpty()
+    }.getOrDefault(emptyList()) else emptyList()
 
     fun save(name: String, bytes: ByteArray) {
         val safe = File(name).name
@@ -66,7 +117,7 @@ class FontStorage(private val context: Context) {
     }
 
     fun delete(name: String): Boolean {
-        val font = list().firstOrNull { it.name.equals(name, ignoreCase = true) } ?: return false
+        val font = list().firstOrNull { fontKey(it.name) == fontKey(name) } ?: return false
         return if (font.uri.scheme == "file") File(requireNotNull(font.uri.path)).delete()
         else context.contentResolver.delete(font.uri, null, null) > 0
     }
@@ -92,6 +143,15 @@ class FontStorage(private val context: Context) {
         }
     }
 }
+
+private const val DIRECTORY_URI = "font_directory_uri"
+
+private fun isFontFile(name: String) = name.substringAfterLast('.', "").lowercase(Locale.ROOT) in FontStorage.EXTENSIONS
+
+fun fontKey(name: String): String = Normalizer.normalize(
+    name.trim().substringAfterLast('/').substringAfterLast('\\'),
+    Normalizer.Form.NFC,
+).lowercase(Locale.ROOT)
 
 class ReaderCache(private val context: Context) {
     private val prefs = context.getSharedPreferences("lumos_reader", Context.MODE_PRIVATE)

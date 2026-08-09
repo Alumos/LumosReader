@@ -202,7 +202,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     private fun ReaderPanelFrame(title: String, modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
         Box(Modifier.fillMaxSize().background(if (einkMode) ComposeColor.Transparent else ComposeColor.Black.copy(alpha = .32f)).clickable { readerPanel = null }, contentAlignment = Alignment.Center) {
             Surface(modifier.fillMaxWidth(if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) .88f else .94f).fillMaxHeight(.88f).clickable(enabled = false) {}, shape = LumosShape, border = lumosBorder(einkMode), shadowElevation = if (einkMode) 0.dp else 8.dp) {
-                Column(Modifier.padding(16.dp)) {
+                Column(Modifier.fillMaxSize().padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) { Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.weight(1f)); androidx.compose.material3.TextButton({ readerPanel = null }) { Text("关闭") } }
                     Spacer(Modifier.height(8.dp)); content()
                 }
@@ -303,7 +303,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         val customTemplates = remember(templateRevision) { settingsStore.templates().take(3) }
         val templates = builtInTemplates().take(3).map { Triple(it.first, it.second, false) } +
             customTemplates.map { Triple(it.first, it.second, true) }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text("排版模板", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 templates.forEach { (name, value, custom) ->
@@ -317,16 +317,39 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                     ) { Box(Modifier.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) { Text(name, maxLines = 1) } }
                 }
             }
-            ValueSlider("正文字号", settings.fontSize.toFloat(), 10f..36f, "${settings.fontSize} sp") { settings = settings.copy(fontSize = it.toInt()); applyAndSave() }
+            ValueSlider("正文字号", settings.fontSize.toFloat(), 16f..45f, "${settings.fontSize} sp") { settings = settings.copy(fontSize = it.toInt().coerceIn(16, 45)); applyAndSave() }
             Text("阅读背景", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { listOf("白色" to "white", "浅绿" to "green", "黑色" to "black").forEach { (label, value) -> androidx.compose.material3.FilterChip((if (einkMode) "white" else settings.background) == value, { if (!einkMode || value == "white") { settings = settings.copy(background = value); applyAndSave() } }, { Text(label) }, enabled = !einkMode || value == "white", border = lumosBorder(einkMode), colors = lumosFilterChipColors(einkMode)) } }
-            val fonts = remember { FontStorage(this@ReaderActivity).list() }
+            var fonts by remember { mutableStateOf<List<LocalFont>>(emptyList()) }
+            LaunchedEffect(Unit) {
+                LumosSession.task({ result -> result.onSuccess { fonts = it } }) { fontStorage.list() }
+            }
             Text("字体", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             FontDropdown("标题字体", settings.titleFontName, fonts) { settings = settings.copy(titleFontName = it); applyAndSave() }
             FontDropdown("正文字体", settings.fontName, fonts) { settings = settings.copy(fontName = it); applyAndSave() }
             Text("自定义模板", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-            Row(Modifier.fillMaxWidth().height(60.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                androidx.compose.material3.OutlinedTextField(templateNameDraft, { templateNameDraft = it }, Modifier.weight(1f).fillMaxHeight(), label = { Text("新模板名称") }, singleLine = true, shape = LumosShape)
+            val templateControlHeight = 56.dp
+            Row(Modifier.fillMaxWidth().height(templateControlHeight), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    Modifier.weight(1f).fillMaxHeight(),
+                    shape = LumosShape,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    BasicTextField(
+                        value = templateNameDraft,
+                        onValueChange = { templateNameDraft = it },
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        decorationBox = { input ->
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                                if (templateNameDraft.isBlank()) Text("新模板名称", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                input()
+                            }
+                        },
+                    )
+                }
                 androidx.compose.material3.Button({ val name = templateNameDraft.trim(); if (name.isNotEmpty() && customTemplates.size < 3) { settingsStore.saveTemplate(name, settings); settings = settings.copy(templateName = name); settingsStore.save(settings); templateNameDraft = ""; templateRevision++ } }, Modifier.width(96.dp).fillMaxHeight(), enabled = customTemplates.size < 3, shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("保存") }
             }
         }
@@ -349,6 +372,13 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     @Composable
     private fun ColumnScope.AdvancedStyleContent() {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            Text("翻页动画", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("平滑滑动" to "slide", "渐入渐出" to "fade", "无动画" to "none").forEach { (label, value) ->
+                    androidx.compose.material3.FilterChip((if (einkMode) "none" else settings.animation) == value, { if (!einkMode) { settings = settings.copy(animation = value); applyAndSave() } }, { Text(label) }, enabled = !einkMode, border = lumosBorder(einkMode), colors = lumosFilterChipColors(einkMode))
+                }
+            }
+            if (einkMode) Text("E‑INK 模式固定使用无动画", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
             ValueSlider("字符间距", settings.letterSpacing, -.1f.. .3f, "%.2f".format(settings.letterSpacing)) { settings = settings.copy(customSpacing = true, letterSpacing = it); applyAndSave() }
             ValueSlider("词间距", settings.wordSpacing, 0f..3f, "%.1f".format(settings.wordSpacing)) { settings = settings.copy(customSpacing = true, wordSpacing = it); applyAndSave() }
             ValueSlider("行间距", settings.lineSpacing, 1f..3f, "%.1f".format(settings.lineSpacing)) { settings = settings.copy(customSpacing = true, lineSpacing = it); applyAndSave() }
@@ -368,7 +398,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
 
     private fun openComic() {
         Log.i("LumosComic", "open book=${book.id} title=${book.title}")
-        val view = BitmapPageView(this).also { pageView = it }
+        val view = BitmapPageView(this).also { pageView = it; it.setPageAnimation(activeAnimation()) }
         stage.addView(view, FrameLayout.LayoutParams(-1, -1))
         val controller = ComicReaderController(book, view, eink) { current, total ->
             currentProgress = if (total <= 1) 1.0 else (current - 1).toDouble() / (total - 1); composeProgress = currentProgress; composeStatus = "第 $current 页 · 共 $total 页"
@@ -382,7 +412,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun openPdf() {
-        val view = BitmapPageView(this).also { pageView = it }
+        val view = BitmapPageView(this).also { pageView = it; it.setPageAnimation(activeAnimation()) }
         stage.addView(view, FrameLayout.LayoutParams(-1, -1)); view.onCenter = ::toggleChrome
         if (Build.VERSION.SDK_INT >= 26) runCatching {
             val source = RangePdfSource(this, "/api/books/${book.id}/content", book.size.toLong())
@@ -410,6 +440,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         stage.addView(view, FrameLayout.LayoutParams(-1, -1)); view.onCenter = ::toggleChrome
         openTrace("text view attached")
         documentImageView = BitmapPageView(this).apply {
+            setPageAnimation(activeAnimation())
             visibility = View.GONE
             onPrevious = ::previous
             onNext = ::next
@@ -457,10 +488,12 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         } else downloadLocal()
     }
 
-    private fun showChapter(index: Int, fraction: Double = 0.0) {
+    private fun showChapter(index: Int, fraction: Double = 0.0, pageDirection: Int? = null) {
         val doc = document ?: return
+        val previousChapter = chapter
         chapter = index.coerceIn(doc.chapters.indices)
         val requestedChapter = chapter
+        val direction = pageDirection ?: requestedChapter.compareTo(previousChapter)
         if (doc.isLazy && !doc.isChapterLoaded(chapter)) {
             openTrace("chapter load start index=$requestedChapter")
             composeStatus = "正在加载 ${doc.chapters[chapter].title}"
@@ -468,7 +501,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                 if (readerDestroyed || isFinishing) return@onSuccess
                 openTrace("chapter load complete index=$requestedChapter chars=${loaded.text.length}")
                 if (document === doc && chapter == requestedChapter) {
-                    showChapter(requestedChapter, fraction)
+                    showChapter(requestedChapter, fraction, direction)
                 }
             }.onFailure { showFailure(it.message ?: "无法加载章节") } }) { doc.chapterAt(requestedChapter) }
             return
@@ -479,10 +512,10 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             textView?.visibility = View.GONE; documentImageView?.visibility = View.VISIBLE
             currentProgress = chapter.toDouble() / doc.chapters.size.coerceAtLeast(1)
             composeProgress = currentProgress; composeStatus = "第 ${chapter + 1} 页 · 共 ${doc.chapters.size} 页"
-            showFixedPage(doc, requestedChapter, imageEntry)
+            showFixedPage(doc, requestedChapter, imageEntry, direction)
         } else {
             documentImageView?.visibility = View.GONE; textView?.visibility = View.VISIBLE
-            textView?.setChapter(item.title, item.text, fraction)
+            textView?.setChapter(item.title, item.text, fraction, requestedChapter != previousChapter, direction)
             openTrace("first text committed index=$requestedChapter chars=${item.text.length} pages=${textView?.pageCount}")
             preloadTextAround(doc, requestedChapter)
         }
@@ -500,11 +533,11 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun showFixedPage(doc: NativeDocument, target: Int, entry: String) {
+    private fun showFixedPage(doc: NativeDocument, target: Int, entry: String, direction: Int) {
         val run = fixedPageGeneration.incrementAndGet()
         fixedPageCache.remove(target)?.let { bitmap ->
             Log.i("LumosComic", "fixed memory hit target=$target")
-            documentImageView?.swapPage(bitmap)
+            documentImageView?.swapPage(bitmap, direction)
             preloadFixedAround(doc, target)
             return
         }
@@ -512,7 +545,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         LumosSession.task({ result -> result.onSuccess { bitmap ->
             if (fixedPageGeneration.get() != run || chapter != target) bitmap.recycle()
             else {
-                documentImageView?.swapPage(bitmap)
+                documentImageView?.swapPage(bitmap, direction)
                 Log.i("LumosComic", "fixed commit target=$target display=${target + 1}/${doc.chapters.size}")
                 preloadFixedAround(doc, target)
             }
@@ -559,7 +592,12 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         Log.i("LumosOpen", "+${SystemClock.elapsedRealtime() - openStartedAt}ms $message book=${book.id}")
     }
 
-    private fun applyAndSave() { settingsStore.save(settings); textView?.let(::applyTextSettings) }
+    private fun applyAndSave() {
+        settingsStore.save(settings)
+        textView?.let(::applyTextSettings)
+        pageView?.setPageAnimation(activeAnimation())
+        documentImageView?.setPageAnimation(activeAnimation())
+    }
 
     private fun builtInTemplates(): List<Pair<String, ReaderSettings>> = listOf(
         "舒适" to settings.copy(templateName = "舒适", fontSize = 19, lineSpacing = 1.70f, margin = 28, customSpacing = true, customMargins = false, paragraphSpacing = 4f, indent = 2, alignment = "justify", background = "white"),
@@ -578,10 +616,11 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         window.statusBarColor = background; window.navigationBarColor = background
         window.decorView.systemUiVisibility = if (foreground == Color.BLACK) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0
         val fonts = fontStorage.list()
+        view.setPageAnimation(activeAnimation())
         fun typeface(name: String): Typeface? {
             if (name.isBlank()) return null
             loadedTypefaces[name]?.let { return it }
-            val loaded = fonts.firstOrNull { it.name == name }?.let { font -> runCatching { fontStorage.open(font).use { it.typeface() } }.getOrNull() }
+            val loaded = fonts.firstOrNull { fontKey(it.name) == fontKey(name) }?.let { font -> runCatching { fontStorage.open(font).use { it.typeface() } }.getOrNull() }
             if (loaded != null) loadedTypefaces[name] = loaded
             return loaded
         }
@@ -602,6 +641,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun showFailure(message: String) { stage.removeAllViews(); stage.addView(TextView(this).apply { text = "$message\n\n返回书库"; gravity = Gravity.CENTER; textSize = 16f; setTextColor(Color.BLACK); setOnClickListener { finish() } }, FrameLayout.LayoutParams(-1, -1)) }
+    private fun activeAnimation() = if (einkMode) "none" else settings.animation
     private fun saveCurrentProgress() = LumosSession.saveProgress(book.id, currentProgress)
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean = when (keyCode) {
@@ -625,7 +665,22 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
 private class PdfController(private val descriptor: ParcelFileDescriptor, private val disposable: File?, private val rangeSource: AutoCloseable?, private val view: BitmapPageView, private val eink: xyz.alumos.lumosreader.reader.nativeview.EInkController, private val position: (Int, Int) -> Unit) : AutoCloseable {
     private val renderer = PdfRenderer(descriptor); val count get() = renderer.pageCount; private var requested = 0; private val generation = AtomicInteger()
     fun previous() = show(requested - 1); fun next() = show(requested + 1)
-    fun show(target: Int) { if (target !in 0 until count) return; requested = target; val run = generation.incrementAndGet(); val width = view.width.coerceAtLeast(1200); LumosSession.task({ result -> result.onSuccess { bitmap -> if (generation.get() != run) bitmap.recycle() else { view.swapPage(bitmap); eink.onPageTurn(view); position(target + 1, count) } } }) { synchronized(renderer) { renderer.openPage(target).use { page -> val height = (width * page.height.toFloat() / page.width).toInt(); android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.RGB_565).also { page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } } } } }
+    fun show(target: Int) {
+        if (target !in 0 until count) return
+        val direction = target.compareTo(requested)
+        requested = target
+        val run = generation.incrementAndGet()
+        val width = view.width.coerceAtLeast(1200)
+        LumosSession.task({ result -> result.onSuccess { bitmap ->
+            if (generation.get() != run) bitmap.recycle()
+            else { view.swapPage(bitmap, direction); eink.onPageTurn(view); position(target + 1, count) }
+        } }) { synchronized(renderer) { renderer.openPage(target).use { page ->
+            val height = (width * page.height.toFloat() / page.width).toInt()
+            android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.RGB_565).also {
+                page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
+        } } }
+    }
     override fun close() { generation.incrementAndGet(); synchronized(renderer) { renderer.close() }; descriptor.close(); rangeSource?.close(); disposable?.delete() }
 }
 

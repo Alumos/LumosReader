@@ -56,12 +56,13 @@ class ComicReaderController(
     private fun show(target: Int) {
         if (closed.get()) return
         if (target !in pages.indices) { Log.w("LumosComic", "ignored target=$target pages=${pages.size}"); return }
+        val direction = target.compareTo(requested)
         requested = target
         val run = generation.incrementAndGet()
         val cached = prefetched.remove(target)
         if (cached != null) {
             Log.i("LumosComic", "memory hit target=$target")
-            commit(target, cached)
+            commit(target, cached, direction)
             preloadAround(target)
             return
         }
@@ -75,15 +76,15 @@ class ComicReaderController(
                     decoded.getOrNull()?.takeIf { !it.isRecycled }?.recycle()
                     return@task
                 }
-                decoded.onSuccess { bitmap -> commit(target, bitmap); preloadAround(target) }
+                decoded.onSuccess { bitmap -> commit(target, bitmap, direction); preloadAround(target) }
                     .onFailure { Log.e("LumosComic", "decode failed target=$target", it) }
             }) { decode(temporary) } }.onFailure { temporary.delete(); Log.e("LumosComic", "download failed target=$target", it) }
         }
     }
 
-    private fun commit(target: Int, bitmap: Bitmap) {
+    private fun commit(target: Int, bitmap: Bitmap, direction: Int) {
         requested = target
-        view.swapPage(bitmap)
+        view.swapPage(bitmap, direction)
         Log.i("LumosComic", "commit target=$target display=${target + 1}/${pages.size}")
         eink.onPageTurn(view)
         val position = if (pages.size <= 1) 1.0 else target.toDouble() / (pages.size - 1)

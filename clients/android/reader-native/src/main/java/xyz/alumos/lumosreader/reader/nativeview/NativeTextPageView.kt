@@ -42,6 +42,7 @@ class NativeTextPageView(context: Context) : View(context) {
     private var starts = intArrayOf(0)
     private var contentLeft = 0
     private var contentRight = 0
+    private var pageAnimation = "slide"
     var page = 0; private set
     val pageCount get() = starts.size
     var onPageChanged: ((Int, Int) -> Unit)? = null
@@ -59,21 +60,49 @@ class NativeTextPageView(context: Context) : View(context) {
         rebuild(fraction)
     }
 
-    fun setChapter(title: String, value: String, fraction: Double = 0.0) {
+    fun setChapter(title: String, value: String, fraction: Double = 0.0, animate: Boolean = false, direction: Int = 1) {
+        val hadContent = content.isNotEmpty()
         chapterTitle = title.trim()
         val trimmed = value.trimStart()
         content = if (chapterTitle.isNotEmpty() && trimmed.startsWith(chapterTitle)) {
             trimmed.removePrefix(chapterTitle).trimStart('\r', '\n', ' ')
         } else value
         rebuild(fraction)
+        if (animate && hadContent) animateCurrentPage(direction)
     }
 
     fun applyStyle(value: Style) {
         if (style == value) return
         style = value
+        resetPageAnimation()
         setBackgroundColor(value.backgroundColor)
         paint.color = value.textColor
         rebuild()
+    }
+
+    fun setPageAnimation(value: String) {
+        pageAnimation = when (value) {
+            "none", "fade", "slide" -> value
+            else -> "slide"
+        }
+        if (pageAnimation == "none") resetPageAnimation()
+    }
+
+    fun animateCurrentPage(direction: Int = 1) {
+        resetPageAnimation()
+        if (pageAnimation == "none" || width <= 0) {
+            invalidate()
+            return
+        }
+        if (pageAnimation == "fade") {
+            alpha = 0f
+            invalidate()
+            animate().alpha(1f).setDuration(180L).start()
+        } else {
+            translationX = width * if (direction < 0) -.12f else .12f
+            invalidate()
+            animate().translationX(0f).setDuration(220L).start()
+        }
     }
 
     fun previous(): Boolean {
@@ -168,9 +197,16 @@ class NativeTextPageView(context: Context) : View(context) {
 
     private fun show(target: Int) {
         if (target !in starts.indices || target == page) return
+        val direction = target.compareTo(page)
         page = target
-        invalidate()
         onPageChanged?.invoke(page, pageCount)
+        animateCurrentPage(direction)
+    }
+
+    private fun resetPageAnimation() {
+        animate().cancel()
+        translationX = 0f
+        alpha = 1f
     }
 
     override fun onDraw(canvas: Canvas) {

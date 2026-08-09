@@ -73,6 +73,7 @@ private enum class AppPage { CONNECTION, LOGIN, LIBRARY, SETTINGS, STATS, FONTS,
 
 class MainActivity : ComponentActivity() {
     private val readerCache by lazy { ReaderCache(this) }
+    private val fontStorage by lazy { FontStorage(this) }
     private val warmupHandler = Handler(Looper.getMainLooper())
     private var indexWarmup: Runnable? = null
     private val prefs by lazy { getSharedPreferences("lumos_connection", MODE_PRIVATE) }
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
     private var server by mutableStateOf<ServerInfo?>(null)
     private var stats by mutableStateOf<ReadingStats?>(null)
     private var fonts by mutableStateOf<List<ServerFont>>(emptyList())
+    private var localFonts by mutableStateOf<List<LocalFont>>(emptyList())
     private var shelves by mutableStateOf<ShelvesState?>(null)
     private var einkEnabled by mutableStateOf(false)
     private var autoScanStarted = false
@@ -93,6 +95,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         einkEnabled = isEInk()
+        refreshLocalFonts()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = when (page) {
                 AppPage.LIBRARY, AppPage.CONNECTION, AppPage.LOGIN -> finish()
@@ -220,16 +223,16 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.widthIn(min = 190.dp, max = 230.dp).fillMaxHeight(), shape = LumosShape, tonalElevation = if (einkEnabled) 0.dp else 2.dp, border = lumosBorder(einkEnabled)) {
                     Column(Modifier.padding(16.dp), content = controls)
                 }
-                LibraryPager(filtered, Modifier.weight(1f).fillMaxHeight(), wide = true)
+                LibraryPager(filtered, Modifier.weight(1f).fillMaxHeight())
             } else Column(Modifier.fillMaxSize().padding(16.dp)) {
-                controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, Modifier.weight(1f), wide = false)
+                controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, Modifier.weight(1f))
             }
         }
     }
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
-    private fun LibraryPager(source: List<Book>, modifier: Modifier, wide: Boolean) {
+    private fun LibraryPager(source: List<Book>, modifier: Modifier) {
         BoxWithConstraints(modifier) {
             val landscapeShape = maxWidth > maxHeight * 1.12f
             val minimumCardWidth = if (landscapeShape) 126.dp else 174.dp
@@ -270,7 +273,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun BookCard(item: LibraryItem, modifier: Modifier) {
-        val book = when (item) { is LibraryItem.BookEntry -> item.book; is LibraryItem.SeriesEntry -> item.books.first(); else -> return }
+        val book = when (item) { is LibraryItem.BookEntry -> item.book; is LibraryItem.SeriesEntry -> item.books.first() }
         val title = if (item is LibraryItem.SeriesEntry) item.name else book.title
         val subtitle = if (item is LibraryItem.SeriesEntry) "${item.books.size} 卷" else "${(book.progress * 100).toInt()}% · ${book.author.ifBlank { book.format.uppercase() }}"
         Column(modifier.fillMaxWidth().clickable {
@@ -392,20 +395,31 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun FontsScreen() = ResponsivePage("字体库", onBack = ::showSettings, bottom = { BlackBackButton("返回设置", ::showSettings) }) { _ ->
-        val storage = remember { FontStorage(this@MainActivity) }
-        var locals by remember(fonts) { mutableStateOf(storage.list()) }
+        val storage = fontStorage
+        val locals = localFonts
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::uploadFont) }
-        OutlinedButton({ picker.launch(arrayOf("font/ttf", "font/otf", "font/woff", "font/woff2", "application/octet-stream")) }, border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text("上传字体") }
-        Text("字体保存在 Downloads/LumosReader/Fonts", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        val directoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            if (storage.grantDirectory(uri)) refreshLocalFonts() else banner = "无法保存字体目录授权"
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton({ picker.launch(arrayOf("font/ttf", "font/otf", "font/woff", "font/woff2", "application/octet-stream")) }, Modifier.weight(1f), border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text("上传字体") }
+            OutlinedButton({ directoryPicker.launch(storage.pickerUri()) }, Modifier.weight(1f), border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text(if (storage.hasDirectoryAccess()) "更换字体目录" else "授权字体目录") }
+        }
+        Text(if (storage.hasDirectoryAccess()) "已授权目录，启动时会自动读取其中的字体" else "Android 需要一次授权才能读取你手动放入的字体；授权后会自动读取", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         Spacer(Modifier.height(12.dp))
-        val rows = fonts.distinctBy { it.name.lowercase() }.map { it.name to it } + locals.filter { local -> fonts.none { it.name.equals(local.name, ignoreCase = true) } }.map { it.name to null }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { rows.forEach { (name, remote) ->
-            val local = locals.firstOrNull { it.name.equals(name, ignoreCase = true) }; var progress by remember(name.lowercase()) { mutableIntStateOf(-1) }
+        val entries = mergeFonts(fonts, locals)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { entries.forEach { entry ->
+            val name = entry.name
+            val remote = entry.remote
+            val local = entry.local
+            val installed = local != null
+            var progress by remember(fontKey(name)) { mutableIntStateOf(-1) }
             Card(border = lumosBorder(einkEnabled)) { Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Aa", style = MaterialTheme.typography.headlineSmall); Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold, maxLines = 1); Text(if (local != null) "已下载 · ${formatBytes(local.size)}" else "服务器字体 · ${formatBytes(remote?.size?.toLong() ?: 0)}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Text("Aa", style = MaterialTheme.typography.headlineSmall); Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold, maxLines = 1); Text(when { remote == null -> "本地字体 · ${formatBytes(local?.size ?: 0)}"; installed -> "云端字体 · 本地已存在 · ${formatBytes(local!!.size)}"; else -> "云端字体 · 未下载 · ${formatBytes(remote.size.toLong())}" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (progress >= 0) CircularProgressIndicator({ progress / 100f }, Modifier.size(38.dp))
-                else if (local != null) TextButton({ storage.delete(local.name); locals = storage.list() }) { Text("删除") }
-                else TextButton({ if (remote != null) { progress = 0; LumosSession.bytesWithProgress(remote.url, remote.size.toLong(), { progress = it }) { result -> result.onSuccess { storage.save(name, it); locals = storage.list(); progress = -1 }.onFailure { progress = -1; banner = LumosSession.friendlyError(it) } } } }) { Text("下载") }
+                else if (installed) TextButton({ storage.delete(local.name); refreshLocalFonts() }) { Text("删除") }
+                else TextButton({ remote?.let { serverFont -> progress = 0; LumosSession.bytesWithProgress(serverFont.url, serverFont.size.toLong(), { progress = it }) { result -> result.onSuccess { storage.save(name, it); refreshLocalFonts(); progress = -1 }.onFailure { progress = -1; banner = LumosSession.friendlyError(it) } } } }) { Text("下载") }
             } }
         } }
     }
@@ -498,7 +512,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { if (bitmap == null) Text(book.title.take(1), style = MaterialTheme.typography.headlineLarge) else androidx.compose.foundation.Image(bitmap!!.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { if (bitmap == null) Text(book.title.take(1), style = MaterialTheme.typography.headlineLarge) else androidx.compose.foundation.Image(bitmap!!.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
     }
 
     private fun connect(address: String, cookie: String?, automatic: Boolean) {
@@ -507,7 +521,7 @@ class MainActivity : ComponentActivity() {
         LumosSession.connect(address, cookie) { result -> loading = false; result.onSuccess { (info, session) -> server = info; prefs.edit().putString("address", LumosSession.client?.baseUrl()).apply(); if (session.authenticated || !info.authRequired) { persistCookie(); loadBooks() } else page = AppPage.LOGIN }.onFailure { page = AppPage.CONNECTION; error = (if (automatic) "上次的服务器暂时无法连接：" else "") + LumosSession.friendlyError(it) } }
     }
     private fun login(password: String) { loading = true; LumosSession.login(password) { result -> loading = false; result.onSuccess { persistCookie(); loadBooks() }.onFailure { error = LumosSession.friendlyError(it) } } }
-    private fun loadBooks(scanAfter: Boolean = true) { loading = true; LumosSession.books { result -> loading = false; result.onSuccess { books = it; page = AppPage.LIBRARY; scheduleRecentIndexWarmup(it); if (scanAfter && !autoScanStarted) { autoScanStarted = true; scanLibrary() } }.onFailure { error = LumosSession.friendlyError(it); if (books.isNotEmpty()) page = AppPage.LIBRARY else page = AppPage.CONNECTION } } }
+    private fun loadBooks(scanAfter: Boolean = true) { loading = true; LumosSession.books { result -> loading = false; result.onSuccess { books = it; page = AppPage.LIBRARY; scheduleRecentIndexWarmup(it); refreshFonts(); if (scanAfter && !autoScanStarted) { autoScanStarted = true; scanLibrary() } }.onFailure { error = LumosSession.friendlyError(it); if (books.isNotEmpty()) page = AppPage.LIBRARY else page = AppPage.CONNECTION } } }
 
     private fun scheduleRecentIndexWarmup(values: List<Book>) {
         indexWarmup?.let(warmupHandler::removeCallbacks)
@@ -552,7 +566,25 @@ class MainActivity : ComponentActivity() {
     }
     private fun scanLibrary() { if (scanning) return; scanning = true; val known = books.map(Book::id).toSet(); LumosSession.scan { result -> result.onSuccess { LumosSession.books { refreshed -> scanning = false; refreshed.onSuccess { updated -> val added = updated.count { it.id !in known }; val removed = books.count { old -> updated.none { it.id == old.id } }; books = updated; banner = if (added + removed == 0) "扫描完成，书库已经是最新" else "扫描完成：新增 $added 本，移除 $removed 本" }.onFailure { banner = LumosSession.friendlyError(it) } } }.onFailure { scanning = false; banner = LumosSession.friendlyError(it) } } }
     private fun loadStats() { loading = true; LumosSession.stats { result -> loading = false; result.onSuccess { stats = it; page = AppPage.STATS }.onFailure { banner = LumosSession.friendlyError(it) } } }
-    private fun loadFonts() { loading = true; LumosSession.fonts { result -> loading = false; result.onSuccess { fonts = it; page = AppPage.FONTS }.onFailure { banner = LumosSession.friendlyError(it) } } }
+    private fun refreshFonts() {
+        refreshLocalFonts()
+        LumosSession.fonts { result -> result.onSuccess { fonts = it } }
+    }
+    private fun refreshLocalFonts() {
+        LumosSession.task({ result ->
+            result.onSuccess { localFonts = it }
+                .onFailure { Log.w("LumosFonts", "local font scan failed", it) }
+        }) { fontStorage.list() }
+    }
+    private fun loadFonts() {
+        page = AppPage.FONTS
+        refreshLocalFonts()
+        loading = true
+        LumosSession.fonts { result ->
+            loading = false
+            result.onSuccess { fonts = it }.onFailure { banner = LumosSession.friendlyError(it) }
+        }
+    }
     private fun loadShelves() { loading = true; LumosSession.shelves { result -> loading = false; result.onSuccess { shelves = it; page = AppPage.SHELVES }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun saveShelves(values: List<Bookshelf>) { loading = true; LumosSession.saveShelves(values.filter { it.name.isNotBlank() && it.path.isNotBlank() }) { result -> loading = false; result.onSuccess { banner = "书架已保存，正在重新扫描"; loadBooks() }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun openBook(book: Book) { LumosSession.selectedBook = book; LumosSession.selectedCollection = listOf(book); startActivity(Intent(this, ReaderActivity::class.java)) }
@@ -565,6 +597,7 @@ class MainActivity : ComponentActivity() {
 
 private data class ComposeLibraryPage(val title: String, val subtitle: String, val items: List<LibraryItem>)
 private data class ReleaseInfo(val version: String, val url: String)
+private data class FontEntry(val name: String, val remote: ServerFont?, val local: LocalFont?)
 private const val PROJECT_URL = "https://github.com/Alumos/LumosReader"
 private const val RELEASE_API = "https://api.github.com/repos/Alumos/LumosReader/releases/latest"
 private fun extractVersion(value: String): String? = Regex("(?i)(?:android-)?v?(\\d+(?:\\.\\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?)").find(value.trim())?.groupValues?.get(1)
@@ -578,13 +611,19 @@ private fun isVersionNewer(candidate: String, current: String): Boolean {
     return false
 }
 private sealed interface LibraryItem {
-    data class Header(val title: String) : LibraryItem
     data class BookEntry(val book: Book) : LibraryItem
     data class SeriesEntry(val name: String, val books: List<Book>) : LibraryItem
 }
-private fun libraryKey(item: LibraryItem) = when (item) { is LibraryItem.BookEntry -> "b:${item.book.id}"; is LibraryItem.SeriesEntry -> "s:${item.name}:${item.books.firstOrNull()?.id}"; is LibraryItem.Header -> "h:${item.title}" }
+private fun libraryKey(item: LibraryItem) = when (item) { is LibraryItem.BookEntry -> "b:${item.book.id}"; is LibraryItem.SeriesEntry -> "s:${item.name}:${item.books.firstOrNull()?.id}" }
 private fun presentWorks(source: List<Book>): List<LibraryItem> { val series = linkedMapOf<String, MutableList<Book>>(); val result = mutableListOf<LibraryItem>(); source.forEach { if (it.shelfKind == "comic" && it.series.isNotBlank()) series.getOrPut("${it.shelf}/${it.category}/${it.series}") { mutableListOf() }.add(it) else result += LibraryItem.BookEntry(it) }; result += series.values.map { LibraryItem.SeriesEntry(it.first().series, it) }; return result }
 private fun formatBytes(bytes: Long): String = when { bytes >= 1024L * 1024 * 1024 -> "%.1f GB".format(bytes / (1024.0 * 1024 * 1024)); bytes >= 1024L * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024)); else -> "%.0f KB".format(bytes / 1024.0) }
+private fun mergeFonts(remote: List<ServerFont>, local: List<LocalFont>): List<FontEntry> {
+    val server = remote.distinctBy { fontKey(it.name) }
+    val localByKey = local.associateBy { fontKey(it.name) }
+    val serverKeys = server.mapTo(HashSet()) { fontKey(it.name) }
+    return server.map { FontEntry(it.name, it, localByKey[fontKey(it.name)]) } +
+        local.filter { fontKey(it.name) !in serverKeys }.map { FontEntry(it.name, null, it) }
+}
 private fun formatDuration(seconds: Long): String = if (seconds < 3600) "${seconds / 60} 分钟" else "${seconds / 3600} 小时 ${(seconds % 3600) / 60} 分钟"
 private fun fillLastThirtyDays(source: List<uniffi.lumos_core.ReadingDay>): List<Pair<String, Long>> {
     val values = source.associate { it.date to it.seconds.toLong() }

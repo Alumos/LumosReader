@@ -17,6 +17,7 @@ class BitmapPageView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val destination = RectF()
     private var page: Bitmap? = null
+    private var pageAnimation = "slide"
     var onPrevious: (() -> Unit)? = null
     var onNext: (() -> Unit)? = null
     var onCenter: (() -> Unit)? = null
@@ -28,11 +29,36 @@ class BitmapPageView(context: Context) : View(context) {
         isHapticFeedbackEnabled = false
     }
 
-    fun swapPage(next: Bitmap) {
+    fun setPageAnimation(value: String) {
+        pageAnimation = when (value) {
+            "none", "fade", "slide" -> value
+            else -> "slide"
+        }
+        if (pageAnimation == "none") resetPageAnimation()
+    }
+
+    fun swapPage(next: Bitmap, direction: Int = 1) {
         val old = page
         page = next
-        invalidate()
+        resetPageAnimation()
+        if (pageAnimation == "fade" && old != null) {
+            alpha = 0f
+            invalidate()
+            animate().alpha(1f).setDuration(180L).start()
+        } else if (pageAnimation == "slide" && old != null && width > 0) {
+            translationX = width * if (direction < 0) -.12f else .12f
+            invalidate()
+            animate().translationX(0f).setDuration(220L).start()
+        } else {
+            invalidate()
+        }
         if (old !== next && old?.isRecycled == false) old.recycle()
+    }
+
+    private fun resetPageAnimation() {
+        animate().cancel()
+        translationX = 0f
+        alpha = 1f
     }
 
     override fun onDraw(canvas: Canvas) {

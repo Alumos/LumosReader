@@ -18,7 +18,8 @@ data class ReaderSettings(
     val leftMargin: Int = 28,
     val rightMargin: Int = 28,
     val indent: Int = 2,
-    val alignment: String = "left",
+    val alignment: String = "justify",
+    val animation: String = "slide",
     val background: String = "white",
     val templateName: String = "舒适阅读",
 )
@@ -28,7 +29,7 @@ class ReaderSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("lumos_reader", Context.MODE_PRIVATE)
 
     fun load(eink: Boolean) = ReaderSettings(
-        fontSize = prefs.getInt("font_size", if (eink) 21 else 19),
+        fontSize = prefs.getInt("font_size", if (eink) 21 else 19).coerceIn(16, 45),
         lineSpacing = prefs.getFloat("line_spacing", 1.75f),
         margin = prefs.getInt("page_margin", 28),
         fontName = prefs.getString("font_name", "").orEmpty(),
@@ -45,13 +46,17 @@ class ReaderSettingsStore(context: Context) {
         // legacy asymmetric settings so old profiles cannot reintroduce drift.
         rightMargin = prefs.getInt("left_margin", 28),
         indent = prefs.getInt("indent", 2),
-        alignment = normalizeAlignment(prefs.getString("alignment", "left").orEmpty()),
+        alignment = normalizeAlignment(
+            if (prefs.getInt("reader_settings_version", 0) < 1 && prefs.getString("alignment", null) == "left") "justify"
+            else prefs.getString("alignment", "justify").orEmpty(),
+        ),
+        animation = if (eink) "none" else normalizeAnimation(prefs.getString("reader_animation", "slide").orEmpty()),
         background = if (eink) "white" else prefs.getString("reading_background", "white").orEmpty(),
         templateName = prefs.getString("template_name", "舒适阅读").orEmpty(),
     )
 
     fun save(value: ReaderSettings) = prefs.edit()
-        .putInt("font_size", value.fontSize)
+        .putInt("font_size", value.fontSize.coerceIn(16, 45))
         .putFloat("line_spacing", value.lineSpacing)
         .putInt("page_margin", value.margin)
         .putString("font_name", value.fontName)
@@ -67,6 +72,8 @@ class ReaderSettingsStore(context: Context) {
         .putInt("right_margin", value.rightMargin)
         .putInt("indent", value.indent)
         .putString("alignment", value.alignment)
+        .putString("reader_animation", normalizeAnimation(value.animation))
+        .putInt("reader_settings_version", 1)
         .putString("reading_background", value.background)
         .putString("template_name", value.templateName)
         .apply()
@@ -89,13 +96,13 @@ class ReaderSettingsStore(context: Context) {
         value.fontSize, value.lineSpacing, value.margin, value.fontName, value.titleFontName,
         value.customSpacing, value.letterSpacing, value.wordSpacing, value.paragraphSpacing,
         value.topMargin, value.bottomMargin, value.leftMargin, value.rightMargin, value.indent,
-        value.alignment, value.customMargins, value.background,
+        value.alignment, value.customMargins, value.background, value.animation,
     ).joinToString("\u001f")
 
     private fun decode(raw: String): ReaderSettings {
         val p = raw.split("\u001f")
         return load(false).copy(
-            fontSize = p.getOrNull(0)?.toIntOrNull() ?: 19,
+            fontSize = (p.getOrNull(0)?.toIntOrNull() ?: 19).coerceIn(16, 45),
             lineSpacing = p.getOrNull(1)?.toFloatOrNull() ?: 1.75f,
             margin = p.getOrNull(2)?.toIntOrNull() ?: 28,
             fontName = p.getOrNull(3).orEmpty(),
@@ -112,6 +119,7 @@ class ReaderSettingsStore(context: Context) {
             alignment = normalizeAlignment(p.getOrNull(14).orEmpty()),
             customMargins = p.getOrNull(15)?.toBoolean() ?: false,
             background = p.getOrNull(16).orEmpty().ifBlank { "white" },
+            animation = normalizeAnimation(p.getOrNull(17).orEmpty()),
         )
     }
 
@@ -121,5 +129,10 @@ class ReaderSettingsStore(context: Context) {
         "右对齐" -> "right"
         "两端对齐" -> "justify"
         else -> "left"
+    }
+
+    private fun normalizeAnimation(value: String) = when (value) {
+        "none", "slide", "fade" -> value
+        else -> "slide"
     }
 }
