@@ -139,6 +139,18 @@ jobs:
             sha256sum "$apk"
           done
 
+      - name: Prepare release notes
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#android-v}"
+          awk -v version="$version" '
+            index($0, "## [" version "]") == 1 { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
+
       - uses: actions/upload-artifact@v7
         with:
           name: LumosReader-Android-${{ github.sha }}
@@ -161,4 +173,4 @@ jobs:
           name: LumosReader ${{ github.ref_name }}
           files: ${{ runner.temp }}/apks/*.apk
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
