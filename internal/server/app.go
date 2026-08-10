@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/alumos/lumosreader/internal/version"
 )
 
 const maxComicPageSize = 64 << 20
@@ -460,7 +462,7 @@ func (a *app) scanLoop(ctx context.Context) {
 func (a *app) handleServer(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":          "微光阅",
-		"version":       version,
+		"version":       version.Value,
 		"api_version":   4,
 		"auth_required": a.cfg.password != "",
 		"formats":       []string{"epub", "mobi", "azw3", "pdf", "cbz", "txt"},

@@ -3,10 +3,11 @@ name: Build Android
 on:
   push:
     branches: [main, dev]
-    tags: ["android-v*"]
+    tags: ["v*"]
   pull_request:
     paths:
       - "clients/android/**"
+      - "internal/version/VERSION"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -58,14 +59,10 @@ jobs:
       - name: Select build version
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
-            echo "LUMOS_VERSION=0.1.8-dev" >> "$GITHUB_ENV"
-          else
-            echo "LUMOS_VERSION=0.1.6-dev" >> "$GITHUB_ENV"
-          fi
+          echo "LUMOS_VERSION=$(tr -d '\r\n' < internal/version/VERSION)" >> "$GITHUB_ENV"
 
       - name: Decode release keystore
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           test -n "$ANDROID_KEYSTORE_BASE64"
@@ -76,7 +73,7 @@ jobs:
           test -s "$RUNNER_TEMP/release.jks"
 
       - name: Require signing secrets for release tags
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        if: startsWith(github.ref, 'refs/tags/v')
         run: test -s "$RUNNER_TEMP/release.jks"
 
       - name: Generate UniFFI bindings
@@ -110,11 +107,12 @@ jobs:
         run: ./gradlew --no-daemon -PversionName="$LUMOS_VERSION" assembleDebug --stacktrace
 
       - name: Rebuild signed release
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: clients/android
         run: |
-          version="${GITHUB_REF_NAME#android-v}"
+          version="${GITHUB_REF_NAME#v}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
+          test "$version" = "$LUMOS_VERSION"
           ./gradlew --no-daemon -PversionName="$version" -PversionCode="${GITHUB_RUN_NUMBER}" assembleRelease
         env:
           ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
@@ -126,7 +124,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/apks"
-          if [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             arm64=(clients/android/app/build/outputs/apk/release/*arm64-v8a*.apk)
             armv7=(clients/android/app/build/outputs/apk/release/*armeabi-v7a*.apk)
             [[ ${#arm64[@]} -eq 1 && ${#armv7[@]} -eq 1 ]]
@@ -149,10 +147,10 @@ jobs:
           done
 
       - name: Prepare release notes
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#android-v}"
+          version="${GITHUB_REF_NAME#v}"
           awk -v version="$version" '
             index($0, "## [" version "]") == 1 { found=1; next }
             found && /^## \[/ { exit }
@@ -177,7 +175,7 @@ jobs:
           if-no-files-found: ignore
 
       - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: LumosReader ${{ github.ref_name }}
           files: ${{ runner.temp }}/apks/*.apk

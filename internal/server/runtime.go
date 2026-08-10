@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-const version = "0.5.1"
-
 type config struct {
 	addr         string
 	libraryDir   string

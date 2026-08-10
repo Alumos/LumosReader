@@ -5,6 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val repositoryVersion = file("../../internal/version/VERSION").readText().trim()
+
 android {
     namespace = "xyz.alumos.lumosreader"
     compileSdk = 36
@@ -14,9 +16,8 @@ android {
         minSdk = 23
         targetSdk = 36
         versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 1
-        // Tagged release builds override this with -PversionName from android-vX.Y.Z.
-        // Untagged local/CI APKs must identify themselves as development builds.
-        versionName = providers.gradleProperty("versionName").orNull ?: "0.1.8-dev"
+        // Release builds may override this with -PversionName; local builds use the repository source.
+        versionName = providers.gradleProperty("versionName").orNull ?: repositoryVersion
     }
 
     signingConfigs {

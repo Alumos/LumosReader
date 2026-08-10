@@ -1,6 +1,22 @@
 # Changelog
 
-这里记录可以交付给用户的变化。Android 正式包使用 android-vX.Y.Z tag 发布；普通 -dev 版本只用于本地或 CI 测试。
+这里记录可以交付给用户的变化。当前开发版本由 `internal/version/VERSION` 统一维护；正式发布使用同一个 `vX.Y.Z` tag 构建服务端镜像和 Android APK。
+
+## [0.1.8-dev] - 2026-08-11
+
+### 服务端
+
+- 统一服务端、Web 和 Android 的开发版本标识，并为后续 `v0.1.8` 发布准备单一 tag 流程。
+
+### Web
+
+- 为普通图书卡片补齐右上角直接收藏操作。
+- 清理 Foliate 阅读器的危险 iframe sandbox 组合警告。
+
+### Android
+
+- 原生 EPUB 阅读器开始保留 XHTML 图片、CSS 样式和图文混排顺序。
+
 
 ## [0.1.7] - 2026-08-10
 

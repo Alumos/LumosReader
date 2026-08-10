@@ -5,7 +5,7 @@
 
 [![Build image](https://github.com/Alumos/LumosReader/actions/workflows/image.yml/badge.svg)](https://github.com/Alumos/LumosReader/actions/workflows/image.yml)
 [![Build Android](https://github.com/Alumos/LumosReader/actions/workflows/android.yml/badge.svg)](https://github.com/Alumos/LumosReader/actions/workflows/android.yml)
-[![Changelog](https://img.shields.io/badge/changelog-0.1.7-7b9d7c)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-0.1.8--dev-7b9d7c)](CHANGELOG.md)
 
 ![微光阅书库预览](docs/preview.png)
 
