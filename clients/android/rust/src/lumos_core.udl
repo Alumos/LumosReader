@@ -43,6 +43,9 @@ dictionary Book {
     string page_direction;
     u64 size;
     string modified;
+    boolean favorite;
+    sequence<string> tags;
+    u32 reading_seconds;
     double progress;
     string locator;
     string progress_time;
@@ -111,6 +114,7 @@ interface ApiClient {
     [Throws=LumosError] Progress progress(string book_id);
     [Throws=LumosError] Progress save_progress(string book_id, double position, string locator);
     [Throws=LumosError] void add_reading_time(string book_id, u32 seconds);
+    [Throws=LumosError] Book save_metadata(string book_id, boolean favorite, sequence<string> tags);
     [Throws=LumosError] ReadingStats stats();
     [Throws=LumosError] sequence<ServerFont> fonts();
     [Throws=LumosError] void upload_font(string file_path, string file_name);

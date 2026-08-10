@@ -72,6 +72,12 @@ pub struct Book {
     pub size: u64,
     pub modified: String,
     #[serde(default)]
+    pub favorite: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reading_seconds: u32,
+    #[serde(default)]
     pub progress: f64,
     #[serde(default)]
     pub locator: String,
@@ -189,6 +195,12 @@ struct ReadingTimeBody {
 }
 
 #[derive(Serialize)]
+struct MetadataBody {
+    favorite: bool,
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct ShelvesBody {
     shelves: Vec<Bookshelf>,
 }
@@ -282,6 +294,14 @@ impl ApiClient {
             Method::POST,
             &format!("/api/books/{book_id}/reading-time"),
             Some(&ReadingTimeBody { seconds }),
+        )
+    }
+
+    pub fn save_metadata(&self, book_id: String, favorite: bool, tags: Vec<String>) -> Result<Book, LumosError> {
+        self.json(
+            Method::PUT,
+            &format!("/api/books/{book_id}/metadata"),
+            Some(&MetadataBody { favorite, tags }),
         )
     }
 
@@ -431,5 +451,34 @@ mod tests {
     #[test]
     fn rejects_page_and_credentials() {
         assert!(normalize_base_url("https://user:pass@example.com/app").is_err());
+    }
+
+    #[test]
+    fn missing_book_metadata_defaults_to_empty_values() {
+        let book: Book = serde_json::from_str(
+            r#"{
+                "id":"book",
+                "title":"Title",
+                "file_name":"book.epub",
+                "format":"epub",
+                "size":1,
+                "modified":"2026-08-10T00:00:00Z"
+            }"#,
+        ).unwrap();
+
+        assert!(!book.favorite);
+        assert!(book.tags.is_empty());
+        assert_eq!(book.reading_seconds, 0);
+    }
+
+    #[test]
+    fn metadata_body_uses_server_field_names() {
+        let value = serde_json::to_value(MetadataBody {
+            favorite: true,
+            tags: vec!["科幻".to_owned(), "待读".to_owned()],
+        }).unwrap();
+
+        assert_eq!(value["favorite"], true);
+        assert_eq!(value["tags"], serde_json::json!(["科幻", "待读"]));
     }
 }
