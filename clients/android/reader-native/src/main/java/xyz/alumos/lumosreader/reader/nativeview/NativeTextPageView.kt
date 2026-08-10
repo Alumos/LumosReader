@@ -5,13 +5,23 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.text.Layout
 import android.text.SpannableString
+import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.style.AlignmentSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.ImageSpan
+import android.text.style.LeadingMarginSpan
+import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
+import android.text.style.ReplacementSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
@@ -39,6 +49,8 @@ class NativeTextPageView(context: Context) : View(context) {
     private val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private var content = ""
     private var chapterTitle = ""
+    private var richText: NativeRichText? = null
+    private var richImages: Map<String, android.graphics.Bitmap> = emptyMap()
     private var layout: StaticLayout? = null
     private var starts = intArrayOf(0)
     private var contentLeft = 0
@@ -56,12 +68,16 @@ class NativeTextPageView(context: Context) : View(context) {
     init { setBackgroundColor(Color.WHITE); isHapticFeedbackEnabled = false }
 
     fun setText(value: String, fraction: Double = 0.0) {
+        releaseRichImages()
+        richText = null
         chapterTitle = ""
         content = value
         rebuild(fraction)
     }
 
     fun setChapter(title: String, value: String, fraction: Double = 0.0, animate: Boolean = false, direction: Int = 1) {
+        releaseRichImages()
+        richText = null
         val hadContent = content.isNotEmpty()
         chapterTitle = title.trim()
         val trimmed = value.trimStart()
@@ -71,6 +87,36 @@ class NativeTextPageView(context: Context) : View(context) {
         rebuild(fraction)
         if (animate && hadContent) animateCurrentPage(direction)
     }
+
+    fun setChapter(
+        title: String,
+        value: NativeRichText,
+        images: Map<String, android.graphics.Bitmap>,
+        fraction: Double = 0.0,
+        animate: Boolean = false,
+        direction: Int = 1,
+    ) {
+        val hadContent = content.isNotEmpty()
+        releaseRichImages()
+        richText = value
+        richImages = images
+        chapterTitle = title.trim()
+        content = value.plainText
+        rebuild(fraction)
+        if (animate && hadContent) animateCurrentPage(direction)
+    }
+
+    fun setRichImages(images: Map<String, android.graphics.Bitmap>) {
+        if (richText == null) {
+            images.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
+            return
+        }
+        releaseRichImages()
+        richImages = images
+        rebuild()
+    }
+
+    fun clearRichImages() = releaseRichImages()
 
     fun applyStyle(value: Style) {
         if (style == value) return
@@ -122,7 +168,7 @@ class NativeTextPageView(context: Context) : View(context) {
         rebuild(if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1))
 
     private fun rebuild(fraction: Double = if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1)) {
-        if (width <= 0 || height <= 0 || (content.isEmpty() && chapterTitle.isEmpty())) return
+        if (width <= 0 || height <= 0 || (content.isEmpty() && chapterTitle.isEmpty() && richText == null)) return
         val density = resources.displayMetrics.density
         val left = (style.leftPaddingDp * density).roundToInt().coerceAtLeast(0)
         val right = (style.rightPaddingDp * density).roundToInt().coerceAtLeast(0)
@@ -137,10 +183,11 @@ class NativeTextPageView(context: Context) : View(context) {
             if (style.indentCharacters > 0 && spaced.isNotBlank()) "　".repeat(style.indentCharacters.coerceIn(0, 8)) + spaced else spaced
         }
         val renderedText = if (chapterTitle.isBlank()) body else "$chapterTitle\n\n$body"
-        val rendered = SpannableString(renderedText).apply {
+        val plainRendered = SpannableString(renderedText).apply {
             if (chapterTitle.isNotBlank()) setSpan(TitleSpan(style.titleTypeface), 0, chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         val contentWidth = (width - contentLeft - contentRight).coerceAtLeast(1)
+        val rendered: CharSequence = richText?.let { buildRichText(it, contentWidth) } ?: plainRendered
         val builder = StaticLayout.Builder.obtain(rendered, 0, rendered.length, paint, contentWidth)
             .setAlignment(when (style.alignment) {
                 "center" -> Layout.Alignment.ALIGN_CENTER
@@ -149,7 +196,7 @@ class NativeTextPageView(context: Context) : View(context) {
             })
             .setLineSpacing(style.paragraphSpacingDp * density, style.lineSpacing)
             .setIncludePad(false)
-        applyJustification(builder)
+        applyJustification(builder, style.alignment == "justify" || richText?.blocks?.any { it.style.alignment == "justify" } == true)
         layout = builder.build()
         val top = (style.topPaddingDp * density).roundToInt().coerceAtLeast(0)
         val bottom = (style.bottomPaddingDp * density).roundToInt().coerceAtLeast(0)
@@ -171,9 +218,90 @@ class NativeTextPageView(context: Context) : View(context) {
         onPageChanged?.invoke(page, pageCount)
     }
 
+    private fun buildRichText(value: NativeRichText, contentWidth: Int): SpannableStringBuilder {
+        val result = SpannableStringBuilder()
+        val showTitle = chapterTitle.isNotBlank() && !value.plainText.trimStart().startsWith(chapterTitle)
+        if (showTitle) {
+            val start = result.length
+            result.append(chapterTitle).append("\n\n")
+            result.setSpan(TitleSpan(style.titleTypeface), start, start + chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        value.blocks.forEachIndexed { index, block ->
+            val blockStart = result.length
+            block.inlines.forEach { inline ->
+                when (inline) {
+                    is NativeInline.Text -> {
+                        val start = result.length
+                        result.append(inline.value)
+                        applyInlineStyle(result, start, result.length, inline.style)
+                    }
+                    is NativeInline.Image -> {
+                        val start = result.length
+                        result.append('\uFFFC')
+                        val bitmap = richImages[inline.entry]?.takeIf { !it.isRecycled }
+                        val span = bitmap?.let { bitmapSpan(it, inline.widthFraction, contentWidth) } ?: MissingImageSpan()
+                        result.setSpan(span, start, result.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+            }
+            if (index != value.blocks.lastIndex) result.append("\n\n")
+            val blockEnd = result.length
+            applyBlockStyle(result, blockStart, blockEnd, block.style)
+        }
+        return result
+    }
+
+    private fun applyInlineStyle(result: SpannableStringBuilder, start: Int, end: Int, value: NativeTextStyle) {
+        if (end <= start) return
+        if (value.fontScale != 1f) result.setSpan(RelativeSizeSpan(value.fontScale), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (value.bold || value.italic) result.setSpan(StyleSpan(if (value.bold && value.italic) Typeface.BOLD_ITALIC else if (value.bold) Typeface.BOLD else Typeface.ITALIC), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        value.color?.let { result.setSpan(ForegroundColorSpan(it), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+    }
+
+    private fun applyBlockStyle(result: SpannableStringBuilder, start: Int, end: Int, value: NativeTextStyle) {
+        if (end <= start) return
+        when (value.alignment) {
+            "center" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_CENTER), start, end, Spanned.SPAN_PARAGRAPH)
+            "right" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_OPPOSITE), start, end, Spanned.SPAN_PARAGRAPH)
+            "left" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_NORMAL), start, end, Spanned.SPAN_PARAGRAPH)
+        }
+        if (value.indentEm > 0f) result.setSpan(LeadingMarginSpan.Standard((value.indentEm * paint.textSize).roundToInt(), 0), start, end, Spanned.SPAN_PARAGRAPH)
+        value.lineHeight?.let { result.setSpan(RelativeLineHeightSpan(it), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+    }
+
+    private fun bitmapSpan(bitmap: android.graphics.Bitmap, widthFraction: Float, contentWidth: Int): ImageSpan {
+        val drawable = BitmapDrawable(resources, bitmap)
+        val width = (contentWidth * widthFraction.coerceIn(.05f, 1f)).roundToInt().coerceAtLeast(1)
+        val height = (width * bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(1)
+        drawable.setBounds(0, 0, width, height)
+        return ImageSpan(drawable, ImageSpan.ALIGN_BASELINE)
+    }
+
+    private class RelativeLineHeightSpan(private val multiplier: Float) : LineHeightSpan {
+        override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: android.graphics.Paint.FontMetricsInt) {
+            val current = fm.descent - fm.ascent
+            val target = (current * multiplier.coerceIn(.7f, 4f)).roundToInt()
+            val extra = target - current
+            fm.descent += extra / 2
+            fm.bottom += extra / 2
+            fm.ascent -= extra - extra / 2
+            fm.top -= extra - extra / 2
+        }
+    }
+
+    private class MissingImageSpan : ReplacementSpan() {
+        override fun getSize(paint: android.graphics.Paint, text: CharSequence, start: Int, end: Int, fm: android.graphics.Paint.FontMetricsInt?): Int = paint.textSize.roundToInt()
+        override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: android.graphics.Paint) {
+            val oldColor = paint.color
+            paint.color = Color.LTGRAY
+            canvas.drawRect(x, top.toFloat(), x + getSize(paint, text, start, end, null), bottom.toFloat(), paint)
+            paint.color = oldColor
+        }
+    }
+
     @SuppressLint("WrongConstant", "NewApi")
-    private fun applyJustification(builder: StaticLayout.Builder) {
-        if (Build.VERSION.SDK_INT >= 26 && style.alignment == "justify") {
+    private fun applyJustification(builder: StaticLayout.Builder, enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= 26 && enabled) {
             // Chinese prose normally has no spaces. INTER_WORD leaves the unused
             // fraction of a character at every line end, which looks like a wider
             // right margin even though both numeric paddings are identical.
@@ -210,6 +338,13 @@ class NativeTextPageView(context: Context) : View(context) {
         alpha = 1f
     }
 
+    private fun releaseRichImages() {
+        richImages.values.distinct().forEach { bitmap ->
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+        richImages = emptyMap()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val current = layout ?: return
@@ -240,4 +375,9 @@ class NativeTextPageView(context: Context) : View(context) {
     }
 
     override fun performClick(): Boolean { super.performClick(); return true }
+
+    override fun onDetachedFromWindow() {
+        releaseRichImages()
+        super.onDetachedFromWindow()
+    }
 }

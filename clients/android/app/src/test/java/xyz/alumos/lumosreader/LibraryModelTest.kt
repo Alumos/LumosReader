@@ -38,6 +38,13 @@ private fun book(
 
 class LibraryModelTest {
     @Test
+    fun richImageSampleSizeKeepsSmallImagesSharpAndBoundsLargeImages() {
+        assertEquals(1, imageSampleSize(1_000, 1_200))
+        assertEquals(2, imageSampleSize(3_000, 1_200))
+        assertEquals(4, imageSampleSize(5_000, 1_200))
+    }
+
+    @Test
     fun favoriteMarkerDistinguishesAllStates() {
         assertEquals("★", favoriteMarker(true, false))
         assertEquals("◐", favoriteMarker(false, true))

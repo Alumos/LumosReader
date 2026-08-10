@@ -16,13 +16,20 @@ import javax.xml.parsers.DocumentBuilderFactory
 import org.xml.sax.InputSource
 import org.xml.sax.Attributes
 import org.xml.sax.helpers.DefaultHandler
+import org.w3c.dom.Element
+import org.w3c.dom.Node
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.FutureTask
 import java.util.LinkedHashMap
 import android.os.SystemClock
 import android.util.Log
 
-data class NativeChapter(val title: String, val text: String, val imageEntry: String? = null)
+data class NativeChapter(
+    val title: String,
+    val text: String,
+    val imageEntry: String? = null,
+    val richText: NativeRichText? = null,
+)
 class NativeDocument(val chapters: List<NativeChapter>, private val chapterLoader: ((Int) -> NativeChapter)? = null, private val resourceLoader: ((String) -> ByteArray)? = null) {
     val isLazy: Boolean get() = chapterLoader != null
     private val loaded = object : LinkedHashMap<Int, NativeChapter>(CHAPTER_CACHE_SIZE, .75f, true) {
@@ -51,6 +58,123 @@ class NativeDocument(val chapters: List<NativeChapter>, private val chapterLoade
 
     private companion object { const val CHAPTER_CACHE_SIZE = 5 }
 }
+
+private data class CssRule(val selectors: List<String>, val declarations: Map<String, String>, val order: Int)
+
+private data class CssSheet(val rules: List<CssRule>) {
+    fun declarations(element: Element): Map<String, String> {
+        val matching = rules.filter { rule -> rule.selectors.any { cssSelectorMatches(it, element) } }
+            .sortedWith(compareBy<CssRule> { rule ->
+                rule.selectors.filter { cssSelectorMatches(it, element) }.maxOfOrNull(::cssSpecificity) ?: 0
+            }.thenBy(CssRule::order))
+        return LinkedHashMap<String, String>().apply {
+            matching.forEach { rule -> putAll(rule.declarations) }
+        }
+    }
+
+    fun plus(other: CssSheet): CssSheet = CssSheet(
+        rules + other.rules.mapIndexed { index, rule -> rule.copy(order = rules.size + index) },
+    )
+}
+
+private fun parseStylesheets(paths: Iterable<String>, read: (String) -> String): CssSheet {
+    val rules = ArrayList<CssRule>()
+    paths.distinct().forEach { path ->
+        runCatching { parseCss(read(path), rules.size) }
+            .getOrNull()
+            ?.let { rules += it.rules }
+    }
+    return CssSheet(rules)
+}
+
+private fun parseCss(value: String, orderOffset: Int = 0): CssSheet {
+    val source = stripCssAtRules(value.replace(Regex("/\\*.*?\\*/", setOf(RegexOption.DOT_MATCHES_ALL)), ""))
+    val rules = ArrayList<CssRule>()
+    var cursor = 0
+    while (cursor < source.length) {
+        val open = source.indexOf('{', cursor)
+        if (open < 0) break
+        val close = matchingBrace(source, open)
+        if (close < 0) break
+        val selectors = source.substring(cursor, open).trim()
+            .split(',').map(String::trim).filter(String::isNotEmpty)
+        val declarations = parseDeclarations(source.substring(open + 1, close))
+        if (selectors.isNotEmpty() && declarations.isNotEmpty()) {
+            rules += CssRule(selectors, declarations, orderOffset + rules.size)
+        }
+        cursor = close + 1
+    }
+    return CssSheet(rules)
+}
+
+private fun parseDeclarations(value: String): Map<String, String> = LinkedHashMap<String, String>().apply {
+    value.split(';').forEach { declaration ->
+        val separator = declaration.indexOf(':')
+        if (separator <= 0) return@forEach
+        val name = declaration.substring(0, separator).trim().lowercase()
+        val raw = declaration.substring(separator + 1).trim()
+            .replace(Regex("\\s*!important\\s*$", RegexOption.IGNORE_CASE), "")
+        if (name.isNotEmpty() && raw.isNotEmpty()) put(name, raw)
+    }
+}
+
+private fun stripCssAtRules(value: String): String {
+    val output = StringBuilder(value.length)
+    var cursor = 0
+    while (cursor < value.length) {
+        if (value[cursor] != '@') {
+            output.append(value[cursor++])
+            continue
+        }
+        val brace = value.indexOf('{', cursor)
+        val semicolon = value.indexOf(';', cursor)
+        if (semicolon >= 0 && (brace < 0 || semicolon < brace)) {
+            cursor = semicolon + 1
+        } else if (brace >= 0) {
+            cursor = (matchingBrace(value, brace) + 1).coerceAtLeast(brace + 1)
+        } else break
+    }
+    return output.toString()
+}
+
+private fun matchingBrace(value: String, open: Int): Int {
+    var depth = 0
+    for (index in open until value.length) {
+        when (value[index]) {
+            '{' -> depth++
+            '}' -> if (--depth == 0) return index
+        }
+    }
+    return -1
+}
+
+private fun cssSelectorMatches(selector: String, element: Element): Boolean {
+    val parts = selector.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
+    if (parts.isEmpty() || !cssCompoundMatches(parts.last(), element)) return false
+    var ancestor = element.parentNode as? Element
+    for (index in parts.lastIndex - 1 downTo 0) {
+        while (ancestor != null && !cssCompoundMatches(parts[index], ancestor)) ancestor = ancestor.parentNode as? Element
+        if (ancestor == null) return false
+        ancestor = ancestor.parentNode as? Element
+    }
+    return true
+}
+
+private fun cssCompoundMatches(selector: String, element: Element): Boolean {
+    val clean = selector.substringBefore(':')
+    val tag = Regex("^[A-Za-z][\\w-]*").find(clean)?.value
+    if (tag != null && !element.tagName.equals(tag, ignoreCase = true)) return false
+    Regex("#([\\w-]+)").find(clean)?.groupValues?.get(1)?.let { id ->
+        if (element.getAttribute("id") != id) return false
+    }
+    val classes = element.getAttribute("class").split(Regex("\\s+")).filter(String::isNotEmpty)
+    return Regex("\\.([\\w-]+)").findAll(clean).all { it.groupValues[1] in classes }
+}
+
+private fun cssSpecificity(selector: String): Int =
+    Regex("#[\\w-]+").findAll(selector).count() * 100 +
+        Regex("\\.[\\w-]+").findAll(selector).count() * 10 +
+        selector.split(Regex("\\s+")).count { Regex("^[A-Za-z][\\w-]*").containsMatchIn(it) }
 
 object LocalBookParser {
     private const val INDEX_MAGIC = 0x4c455049
@@ -137,19 +261,29 @@ object LocalBookParser {
     }
 
     private fun remoteDocument(index: List<EpubIndexEntry>, entries: Map<String, RemoteZip.Entry>, entryBytes: (String) -> ByteArray): NativeDocument {
+        val cssCache = ConcurrentHashMap<String, String>()
+        val readStyles: (String) -> String = { path ->
+            cssCache[path] ?: entryBytes(path).toString(Charsets.UTF_8).also { cssCache.putIfAbsent(path, it) }
+        }
         val metadata = index.mapIndexed { chapterIndex, item -> NativeChapter(indexTitle(item, chapterIndex), "") }
         return NativeDocument(metadata, { chapterIndex ->
             val item = index[chapterIndex]
             val path = item.path
             val html = entryBytes(path).toString(Charsets.UTF_8)
-            val parsed = parseHtmlChapter(html, path, entries)
+            val parsed = parseHtmlChapter(html, path, entries, readStyles)
             parsed.copy(title = item.title.ifBlank { parsed.title })
         }, { path -> entryBytes(path) })
     }
 
-    private fun parseHtmlChapter(html: String, href: String, entries: Map<String, RemoteZip.Entry>): NativeChapter {
+    private fun parseHtmlChapter(html: String, href: String, entries: Map<String, RemoteZip.Entry>, styleLoader: ((String) -> String)? = null): NativeChapter {
         val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)?.groupValues?.get(1)?.let(::htmlText)?.trim().orEmpty()
             .ifBlank { href.substringAfterLast('/').substringBeforeLast('.') }
+        parseRichChapter(html, href, entries, styleLoader)?.let { rich ->
+            if (rich.plainText.isBlank() && rich.imageEntries.size == 1) {
+                return NativeChapter(title, "", imageEntry = rich.imageEntries.single())
+            }
+            return NativeChapter(title, rich.plainText, richText = rich)
+        }
         val body = Regex("<body[^>]*>(.*?)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)?.groupValues?.get(1) ?: html
         val text = htmlText(body).replace(Regex("\\n{3,}"), "\\n\\n").trim()
         val imageHref = Regex("<(img|image)[^>]+(?:src|href|xlink:href)\\s*=\\s*[\"']([^\"']+)", RegexOption.IGNORE_CASE).find(body)?.groupValues?.get(2)
@@ -226,6 +360,13 @@ object LocalBookParser {
     }
 
     private fun localDocument(file: File, index: List<EpubIndexEntry>, entries: Map<String, RemoteZip.Entry>): NativeDocument {
+        val cssCache = ConcurrentHashMap<String, String>()
+        val readStyles: (String) -> String = { path ->
+            cssCache[path] ?: ZipFile(file).use { current ->
+                val entry = current.getEntry(path) ?: error("missing stylesheet: $path")
+                current.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+            }.also { cssCache.putIfAbsent(path, it) }
+        }
         val metadata = index.mapIndexed { chapterIndex, item -> NativeChapter(indexTitle(item, chapterIndex), "") }
         return NativeDocument(metadata, { chapterIndex ->
             val item = index[chapterIndex]
@@ -234,7 +375,7 @@ object LocalBookParser {
                 val entry = current.getEntry(path) ?: error("EPUB 缺少章节：$path")
                 current.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
             }
-            val parsed = parseHtmlChapter(html, path, entries)
+            val parsed = parseHtmlChapter(html, path, entries, readStyles)
             parsed.copy(title = item.title.ifBlank { parsed.title })
         }, { entry -> image(file, entry) })
     }
@@ -274,6 +415,273 @@ object LocalBookParser {
         require(size in 0..MAX_INDEX_STRING_BYTES)
         return ByteArray(size).also(::readFully).toString(Charsets.UTF_8)
     }
+
+    private val blockTags = setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "blockquote", "li", "pre")
+
+    private fun parseRichChapter(html: String, href: String, entries: Map<String, RemoteZip.Entry>, styleLoader: ((String) -> String)?): NativeRichText? = runCatching {
+        val document = secureDocuments().newDocumentBuilder().apply {
+            setEntityResolver { _, _ -> InputSource(StringReader("")) }
+        }.parse(InputSource(StringReader(stripXmlDoctype(html))))
+        val body = firstElement(document, "body") ?: document.documentElement
+        val styles = styleLoader?.let { parseStylesheets(stylesheetLinks(document, href), it) } ?: CssSheet(emptyList())
+        val inlineCss = buildString {
+            val nodes = document.getElementsByTagName("style")
+            for (index in 0 until nodes.length) append(nodes.item(index).textContent.orEmpty()).append('\n')
+        }
+        val sheet = styles.plus(parseCss(inlineCss, styles.rules.size))
+        val blocks = renderContainer(body, NativeTextStyle(), href, entries, sheet)
+        NativeRichText(blocks)
+    }.getOrNull()?.takeIf { it.blocks.isNotEmpty() }
+
+    private fun stylesheetLinks(document: org.w3c.dom.Document, href: String): List<String> {
+        val namespaced = document.getElementsByTagNameNS("*", "link")
+        val nodes = if (namespaced.length > 0) namespaced else document.getElementsByTagName("link")
+        return buildList {
+            for (index in 0 until nodes.length) {
+                val element = nodes.item(index) as? Element ?: continue
+                if (!element.getAttribute("rel").split(Regex("\\s+")).any { it.equals("stylesheet", ignoreCase = true) }) continue
+                val raw = element.getAttribute("href").trim()
+                if (raw.isNotEmpty()) add(normalizeEntry(href.substringBeforeLast('/', ""), raw))
+            }
+        }.distinct()
+    }
+
+    private fun renderContainer(
+        parent: Element,
+        inherited: NativeTextStyle,
+        href: String,
+        entries: Map<String, RemoteZip.Entry>,
+        styles: CssSheet,
+    ): List<NativeBlock> {
+        val parentStyle = resolveTextStyle(parent, inherited, styles)
+        val blocks = ArrayList<NativeBlock>()
+        val inline = ArrayList<NativeInline>()
+        fun flush() {
+            trimInlineEdges(inline)
+            if (inline.isNotEmpty()) blocks += NativeBlock(inline.toList(), parentStyle)
+            inline.clear()
+        }
+        val children = parent.childNodes
+        for (index in 0 until children.length) {
+            val child = children.item(index)
+            if (child is Element && elementName(child) in blockTags) {
+                flush()
+                blocks += renderBlock(child, parentStyle, href, entries, styles)
+            } else {
+                appendInline(child, parentStyle, href, entries, styles, inline)
+            }
+        }
+        flush()
+        return blocks
+    }
+
+    private fun renderBlock(
+        element: Element,
+        inherited: NativeTextStyle,
+        href: String,
+        entries: Map<String, RemoteZip.Entry>,
+        styles: CssSheet,
+    ): List<NativeBlock> {
+        val declarations = cssDeclarations(element, styles)
+        val blockStyle = resolveTextStyle(element, inherited, declarations)
+        val blocks = ArrayList<NativeBlock>()
+        val inline = ArrayList<NativeInline>()
+        fun flush() {
+            trimInlineEdges(inline)
+            if (inline.isNotEmpty()) {
+                blocks += NativeBlock(
+                    inline.toList(),
+                    blockStyle,
+                )
+            }
+            inline.clear()
+        }
+        val children = element.childNodes
+        for (index in 0 until children.length) {
+            val child = children.item(index)
+            if (child is Element && elementName(child) in blockTags) {
+                flush()
+                blocks += renderBlock(child, blockStyle, href, entries, styles)
+            } else {
+                appendInline(child, blockStyle, href, entries, styles, inline)
+            }
+        }
+        flush()
+        return blocks
+    }
+
+    private fun appendInline(
+        node: Node,
+        inherited: NativeTextStyle,
+        href: String,
+        entries: Map<String, RemoteZip.Entry>,
+        styles: CssSheet,
+        target: MutableList<NativeInline>,
+    ) {
+        when (node.nodeType) {
+            Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
+                val value = node.nodeValue.orEmpty().replace(Regex("\\s+"), " ")
+                if (value.isNotBlank()) appendText(target, value, inherited)
+            }
+            Node.ELEMENT_NODE -> {
+                val element = node as Element
+                when (elementName(element)) {
+                    "br" -> appendText(target, "\n", inherited)
+                    "img", "image" -> {
+                        val raw = element.getAttribute("src").ifBlank {
+                            element.getAttribute("href").ifBlank { element.getAttribute("xlink:href") }
+                        }
+                        val entry = raw.takeIf(String::isNotBlank)
+                            ?.let { normalizeEntry(href.substringBeforeLast('/', ""), it) }
+                            ?.takeIf(entries::containsKey)
+                        if (entry != null) {
+                            val declarations = cssDeclarations(element, styles)
+                            val width = declarations["width"] ?: element.getAttribute("width")
+                            target += NativeInline.Image(entry, parseWidthFraction(width))
+                        }
+                    }
+                    else -> {
+                        val style = resolveTextStyle(element, inherited, styles)
+                        val children = element.childNodes
+                        for (index in 0 until children.length) appendInline(children.item(index), style, href, entries, styles, target)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun appendText(target: MutableList<NativeInline>, value: String, style: NativeTextStyle) {
+        if (value.isEmpty()) return
+        val previous = target.lastOrNull() as? NativeInline.Text
+        if (previous != null && previous.style == style) {
+            target[target.lastIndex] = NativeInline.Text(previous.value + value, style)
+        } else {
+            target += NativeInline.Text(value, style)
+        }
+    }
+
+    private fun trimInlineEdges(inlines: MutableList<NativeInline>) {
+        while (inlines.firstOrNull() is NativeInline.Text) {
+            val first = inlines.first() as NativeInline.Text
+            val value = first.value.trimStart()
+            if (value.isEmpty()) inlines.removeAt(0) else {
+                inlines[0] = first.copy(value = value)
+                break
+            }
+        }
+        while (inlines.lastOrNull() is NativeInline.Text) {
+            val last = inlines.last() as NativeInline.Text
+            val value = last.value.trimEnd()
+            if (value.isEmpty()) inlines.removeAt(inlines.lastIndex) else {
+                inlines[inlines.lastIndex] = last.copy(value = value)
+                break
+            }
+        }
+    }
+
+    private fun cssDeclarations(element: Element, styles: CssSheet): Map<String, String> = LinkedHashMap<String, String>().apply {
+        putAll(styles.declarations(element))
+        putAll(parseDeclarations(element.getAttribute("style")))
+    }
+
+    private fun resolveTextStyle(element: Element, inherited: NativeTextStyle, styles: CssSheet): NativeTextStyle =
+        resolveTextStyle(element, inherited, cssDeclarations(element, styles))
+
+    private fun resolveTextStyle(element: Element, inherited: NativeTextStyle, declarations: Map<String, String>): NativeTextStyle {
+        val tag = elementName(element)
+        val scale = declarations["font-size"]?.let { parseFontScale(it, inherited.fontScale) }
+            ?: inherited.fontScale * when (tag) {
+                "h1" -> 1.5f
+                "h2" -> 1.35f
+                "h3" -> 1.2f
+                "h4" -> 1.1f
+                else -> 1f
+            }
+        val bold = when (declarations["font-weight"]?.lowercase()) {
+            null -> inherited.bold || tag in setOf("h1", "h2", "h3", "h4", "h5", "h6", "strong", "b")
+            "normal" -> false
+            "bold", "bolder" -> true
+            else -> declarations["font-weight"]?.toIntOrNull()?.let { it >= 600 } ?: inherited.bold
+        }
+        val italic = when (declarations["font-style"]?.lowercase()) {
+            "normal" -> false
+            "italic", "oblique" -> true
+            else -> inherited.italic || tag in setOf("em", "i", "cite")
+        }
+        return NativeTextStyle(
+            fontScale = scale.coerceIn(.4f, 4f),
+            bold = bold,
+            italic = italic,
+            color = declarations["color"]?.let(::parseCssColor) ?: inherited.color,
+            alignment = declarations["text-align"]?.lowercase()?.takeIf { it in setOf("left", "right", "center", "justify") } ?: inherited.alignment,
+            indentEm = declarations["text-indent"]?.let(::parseLengthEm) ?: inherited.indentEm,
+            lineHeight = declarations["line-height"]?.let(::parseLineHeight) ?: inherited.lineHeight,
+        )
+    }
+
+    private fun parseFontScale(value: String, parent: Float): Float {
+        val raw = value.substringBefore('!').trim().lowercase()
+        return when {
+            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull() ?: parent
+            raw.endsWith("em") -> parent * (raw.removeSuffix("em").toFloatOrNull() ?: 1f)
+            raw.endsWith("%") -> parent * ((raw.removeSuffix("%").toFloatOrNull() ?: 100f) / 100f)
+            raw.endsWith("px") -> (raw.removeSuffix("px").toFloatOrNull() ?: 16f) / 16f
+            raw == "small" -> parent * .85f
+            raw == "large" -> parent * 1.2f
+            else -> raw.toFloatOrNull() ?: parent
+        }
+    }
+
+    private fun parseLengthEm(value: String?): Float {
+        val raw = value?.substringBefore('!')?.trim()?.lowercase().orEmpty()
+        return when {
+            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull() ?: 0f
+            raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull() ?: 0f
+            raw.endsWith("px") -> (raw.removeSuffix("px").toFloatOrNull() ?: 0f) / 16f
+            raw.endsWith("%") -> (raw.removeSuffix("%").toFloatOrNull() ?: 0f) / 100f
+            else -> raw.toFloatOrNull() ?: 0f
+        }
+    }
+
+    private fun parseLineHeight(value: String): Float? {
+        val raw = value.substringBefore('!').trim().lowercase()
+        return when {
+            raw == "normal" -> null
+            raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull()
+            raw.endsWith("px") -> (raw.removeSuffix("px").toFloatOrNull() ?: 16f) / 16f
+            raw.endsWith("%") -> (raw.removeSuffix("%").toFloatOrNull() ?: 100f) / 100f
+            else -> raw.toFloatOrNull()
+        }?.coerceIn(.7f, 4f)
+    }
+
+    private fun parseWidthFraction(value: String): Float {
+        val raw = value.substringBefore('!').trim().lowercase()
+        return when {
+            raw.endsWith("%") -> (raw.removeSuffix("%").toFloatOrNull() ?: 100f) / 100f
+            raw.endsWith("px") -> 1f
+            else -> raw.toFloatOrNull()?.let { if (it <= 1f) it else 1f } ?: 1f
+        }.coerceIn(.05f, 1f)
+    }
+
+    private fun parseCssColor(value: String): Int? = runCatching {
+        val raw = value.trim().lowercase()
+        when (raw) {
+            "grey" -> android.graphics.Color.GRAY
+            "transparent" -> null
+            else -> android.graphics.Color.parseColor(raw)
+        }
+    }.getOrNull()
+
+    private fun firstElement(document: org.w3c.dom.Document, name: String): Element? =
+        (document.getElementsByTagNameNS("*", name).item(0) as? Element)
+            ?: (document.getElementsByTagName(name).item(0) as? Element)
+
+    private fun elementName(element: Element) = element.tagName.substringAfter(':').lowercase()
+
+    private fun stripXmlDoctype(value: String) = value.replace(
+        Regex("<!DOCTYPE[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+        "",
+    )
 
     private fun parseMobi(file: File): NativeDocument {
         val bytes = file.readBytes()

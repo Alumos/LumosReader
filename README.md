@@ -217,7 +217,7 @@ ghcr.io/alumos/lumosreader:sha-<commit>
 ghcr.io/alumos/lumosreader:<semver>
 ```
 
-Android 使用 android-vX.Y.Z tag 构建两个 ABI 的签名 APK 并创建 GitHub Release；普通 vX.Y.Z tag 为镜像生成 semver 标签。正式 Android Release 需要仓库配置签名相关 Secrets。
+Android 使用统一的 vX.Y.Z tag 构建两个 ABI 的签名 APK 并创建 GitHub Release；同一个 tag 也会为镜像生成 semver 标签。正式 Android Release 需要仓库配置签名相关 Secrets。
 
 本仓库的版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 

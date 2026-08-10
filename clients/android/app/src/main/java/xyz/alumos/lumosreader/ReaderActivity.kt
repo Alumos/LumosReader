@@ -68,6 +68,15 @@ import java.io.File
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
+private const val RICH_IMAGE_MEMORY_BUDGET_BYTES = 32 * 1024 * 1024
+
+internal fun imageSampleSize(longestSide: Int, targetSide: Int): Int {
+    if (longestSide <= 0 || targetSide <= 0) return 1
+    var sample = 1
+    while (longestSide / sample > targetSide * 2) sample *= 2
+    return sample
+}
+
 class ReaderActivity : androidx.activity.ComponentActivity() {
     private val openStartedAt = SystemClock.elapsedRealtime()
     private val book: Book by lazy { requireNotNull(LumosSession.selectedBook) }
@@ -87,6 +96,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     private var document: NativeDocument? = null
     private var documentFile: File? = null
     private val fixedPageGeneration = AtomicInteger()
+    private val richGeneration = AtomicInteger()
     private val fixedPageCache = object : LinkedHashMap<Int, android.graphics.Bitmap>(3, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, android.graphics.Bitmap>?): Boolean {
             if (size <= 2) return false
@@ -564,14 +574,63 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         val item = doc.chapterAt(chapter)
         val imageEntry = item.imageEntry
         if (imageEntry != null) {
+            richGeneration.incrementAndGet()
+            textView?.clearRichImages()
             textView?.visibility = View.GONE; documentImageView?.visibility = View.VISIBLE
             composeStatus = "第 ${chapter + 1} 页 · 共 ${doc.chapters.size} 页"
             showFixedPage(doc, requestedChapter, imageEntry, direction)
+        } else if (item.richText != null) {
+            documentImageView?.visibility = View.GONE; textView?.visibility = View.VISIBLE
+            val rich = requireNotNull(item.richText)
+            val run = richGeneration.incrementAndGet()
+            val imageTarget = (textView?.width ?: resources.displayMetrics.widthPixels).coerceAtLeast(720) * 2
+            textView?.setChapter(item.title, rich, emptyMap(), fraction, requestedChapter != previousChapter, direction)
+            preloadTextAround(doc, requestedChapter)
+            if (rich.imageEntries.isEmpty()) {
+                openTrace("first rich text committed index=$requestedChapter chars=${item.text.length} pages=${textView?.pageCount}")
+            } else {
+                composeStatus = "正在加载章节图片"
+                LumosSession.task({ result ->
+                    result.onSuccess { images ->
+                        if (readerDestroyed || isFinishing || richGeneration.get() != run || document !== doc || chapter != requestedChapter) {
+                            images.values.distinct().forEach { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() }
+                            return@onSuccess
+                        }
+                        textView?.setRichImages(images)
+                        openTrace("first rich text committed index=$requestedChapter chars=${item.text.length} images=${images.size} pages=${textView?.pageCount}")
+                    }.onFailure { error -> showFailure(error.message ?: "无法加载章节图片") }
+                }) { loadRichImages(doc, rich, imageTarget) }
+            }
         } else {
+            richGeneration.incrementAndGet()
             documentImageView?.visibility = View.GONE; textView?.visibility = View.VISIBLE
             textView?.setChapter(item.title, item.text, fraction, requestedChapter != previousChapter, direction)
             openTrace("first text committed index=$requestedChapter chars=${item.text.length} pages=${textView?.pageCount}")
             preloadTextAround(doc, requestedChapter)
+        }
+    }
+
+    private fun loadRichImages(doc: NativeDocument, rich: xyz.alumos.lumosreader.reader.nativeview.NativeRichText, targetSide: Int): Map<String, android.graphics.Bitmap> = buildMap {
+        var usedBytes = 0
+        rich.imageEntries.forEach { entry ->
+            val bitmap = runCatching { doc.resource(entry) }
+                .getOrNull()
+                ?.let { bytes ->
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                        inSampleSize = imageSampleSize(maxOf(bounds.outWidth, bounds.outHeight), targetSide)
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    })
+                }
+            if (bitmap == null) return@forEach
+            val allocation = bitmap.allocationByteCount
+            if (usedBytes + allocation > RICH_IMAGE_MEMORY_BUDGET_BYTES) {
+                bitmap.recycle()
+            } else {
+                put(entry, bitmap)
+                usedBytes += allocation
+            }
         }
     }
 
@@ -718,6 +777,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     override fun onDestroy() {
         readerDestroyed = true
         fixedPageGeneration.incrementAndGet()
+        richGeneration.incrementAndGet()
         fixedPageCache.values.forEach { it.takeIf { bitmap -> !bitmap.isRecycled }?.recycle() }
         fixedPageCache.clear(); fixedPageLoading.clear()
         comic?.close(); pdf?.close(); saveCurrentProgress(); LumosSession.task<Unit>({}) { cache.trim() }

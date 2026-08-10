@@ -57,15 +57,34 @@ class LocalBookParserTest {
                 <package><manifest><item id="chapter" href="chapter.xhtml"/></manifest>
                 <spine><itemref idref="chapter"/></spine></package>
             """.trimIndent())
+            entry("OPS/Styles/style.css", """
+                .imgh img { width: 100%; }
+                p { font-size: 2em !important; }
+                h1.part-title { text-align: center; font-size: 1.3em; }
+                span.szbig { font-size: 1.5em; }
+            """.trimIndent())
+            entry("OPS/Styles/other.css", "p { font-size: .5em; }")
             entry("OPS/chapter.xhtml", """
-                <html><body><div><img src="images/header.jpg"/></div>
-                <p>所有人都会死，包括我。</p><h1>第一部</h1></body></html>
+                <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+                <html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="Styles/style.css"/></head><body><div class="imgh"><img src="images/header.jpg"/></div>
+                <p><strong>bold</strong><em>italic</em>所有人都会死，包括我。</p><h1 class="part-title">第一部<br/><span class="szbig">小丑</span></h1></body></html>
             """.trimIndent())
             entry("OPS/images/header.jpg", "not-a-real-image")
         }
         val chapter = LocalBookParser.parse(file, "epub").chapterAt(0)
         assertTrue(chapter.text.contains("所有人都会死"))
         assertEquals(null, chapter.imageEntry)
+        val rich = requireNotNull(chapter.richText)
+        assertEquals(listOf("OPS/images/header.jpg"), rich.imageEntries)
+        assertTrue(rich.blocks.any { block -> block.inlines.any { it is NativeInline.Image } })
+        assertTrue(rich.blocks.any { it.style.alignment == "center" })
+        assertTrue(rich.blocks.any { it.style.fontScale == 2f })
+        assertTrue(rich.blocks.flatMap { it.inlines }.any { it is NativeInline.Text && it.value == "bold" && it.style.bold })
+        assertTrue(rich.blocks.flatMap { it.inlines }.any { it is NativeInline.Text && it.value == "italic" && it.style.italic })
+        assertTrue(rich.blocks.flatMap { it.inlines }.filterIsInstance<NativeInline.Text>().any { it.style.fontScale > 1f })
+        val firstImage = rich.blocks.indexOfFirst { it.inlines.any { inline -> inline is NativeInline.Image } }
+        val firstText = rich.blocks.indexOfFirst { it.inlines.any { inline -> inline is NativeInline.Text && inline.value.contains("所有人都会死") } }
+        assertTrue(firstImage in 0 until firstText)
         file.delete()
     }
 

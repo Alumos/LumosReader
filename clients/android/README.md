@@ -26,7 +26,7 @@ cd ..
 gradle lint test assembleRelease
 ```
 
-GitHub Actions 会生成独立的 `arm64-v8a` 与 `armeabi-v7a` APK。`android-v*` 标签在配置四个签名 Secret 后发布签名 APK。
+GitHub Actions 会生成独立的 `arm64-v8a` 与 `armeabi-v7a` APK。统一的 `v*` 标签在配置四个签名 Secret 后发布签名 APK。
 
 ## 当前阅读路径
 

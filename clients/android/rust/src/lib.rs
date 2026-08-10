@@ -216,7 +216,7 @@ pub fn create_client(base_url: String, session_cookie: Option<String>) -> Result
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(30))
-        .user_agent("LumosReader-Android/0.1")
+        .user_agent(concat!("LumosReader-Android/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| LumosError::Network)?;

@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val repositoryVersion = file("../../internal/version/VERSION").readText().trim()
+val repositoryVersion = rootProject.file("../../internal/version/VERSION").readText().trim()
 
 android {
     namespace = "xyz.alumos.lumosreader"
