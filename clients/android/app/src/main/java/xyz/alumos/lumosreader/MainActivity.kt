@@ -67,7 +67,6 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
-import kotlin.math.floor
 
 private enum class AppPage { CONNECTION, LOGIN, LIBRARY, SETTINGS, STATS, FONTS, CACHE, SHELVES, ABOUT }
 
@@ -177,17 +176,25 @@ class MainActivity : ComponentActivity() {
     private fun LibraryScreen() {
         var shelf by rememberSaveable { mutableStateOf("全部书架") }
         var category by rememberSaveable { mutableStateOf("全部分类") }
+        var tagFilter by rememberSaveable { mutableStateOf("全部标签") }
+        var favoriteOnly by rememberSaveable { mutableStateOf(false) }
         var query by rememberSaveable { mutableStateOf("") }
         val shelfNames = remember(books) { listOf("全部书架") + books.map(Book::shelf).filter(String::isNotBlank).distinct().sorted() }
         if (shelf !in shelfNames) shelf = "全部书架"
-        val categoryNames = remember(books, shelf) { listOf("全部分类") + books.asSequence().filter { shelf == "全部书架" || it.shelf == shelf }.map(Book::category).filter(String::isNotBlank).distinct().sorted().toList() }
+        val tagOptions = remember(books) { listOf("全部标签") + books.flatMap { it.tags }.distinct().sorted() }
+        if (tagFilter !in tagOptions) tagFilter = "全部标签"
+        val categoryNames = remember(books, shelf) { listOf("全部分类") + books.asSequence().filter { shelf == "全部书架" || it.shelf == shelf }.map { it.category.ifBlank { "未分类" } }.distinct().sorted().toList() }
         if (category !in categoryNames) category = "全部分类"
-        val filtered = remember(books, shelf, category, query) {
+        val filtered = remember(books, shelf, category, query, favoriteOnly, tagFilter) {
             books.filter { book ->
-                (shelf == "全部书架" || book.shelf == shelf) && (category == "全部分类" || book.category == category) &&
-                    (query.isBlank() || "${book.title} ${book.author} ${book.series}".contains(query.trim(), true))
+                (shelf == "全部书架" || book.shelf == shelf) &&
+                    (category == "全部分类" || (category == "未分类" && book.category.isBlank()) || book.category == category) &&
+                    (query.isBlank() || "${book.title} ${book.author} ${book.series}".contains(query.trim(), true)) &&
+                    (!favoriteOnly || book.favorite) &&
+                    (tagFilter == "全部标签" || tagFilter in book.tags)
             }
         }
+        val includeRecent = shelf == "全部书架" && category == "全部分类" && query.isBlank() && !favoriteOnly && tagFilter == "全部标签"
         val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
         val focusManager = LocalFocusManager.current
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().pointerInput(Unit) {
@@ -212,10 +219,14 @@ class MainActivity : ComponentActivity() {
                         Box(Modifier.weight(1f)) { AdaptiveDropdown("书架", shelf, shelfNames) { shelf = it; category = "全部分类" } }
                         Box(Modifier.weight(1f)) { AdaptiveDropdown("分类", category, categoryNames) { category = it } }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    AdaptiveDropdown("标签", tagFilter, tagOptions) { tagFilter = it }
                 } else {
                     AdaptiveDropdown("书架", shelf, shelfNames) { shelf = it; category = "全部分类" }
                     Spacer(Modifier.height(10.dp)); AdaptiveDropdown("分类", category, categoryNames) { category = it }
+                    Spacer(Modifier.height(10.dp)); AdaptiveDropdown("标签", tagFilter, tagOptions) { tagFilter = it }
                 }
+                Spacer(Modifier.height(10.dp)); FilterChip(favoriteOnly, { favoriteOnly = !favoriteOnly }, { Text("只看收藏") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled))
                 Spacer(Modifier.height(10.dp)); OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().heightIn(min = 52.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
                 Spacer(Modifier.height(10.dp)); Text("${presentWorks(filtered, books).size} 部作品", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -223,41 +234,34 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.widthIn(min = 190.dp, max = 230.dp).fillMaxHeight(), shape = LumosShape, tonalElevation = if (einkEnabled) 0.dp else 2.dp, border = lumosBorder(einkEnabled)) {
                     Column(Modifier.padding(16.dp), content = controls)
                 }
-                LibraryPager(filtered, Modifier.weight(1f).fillMaxHeight())
+                LibraryPager(filtered, books, includeRecent, Modifier.weight(1f).fillMaxHeight())
             } else Column(Modifier.fillMaxSize().padding(16.dp)) {
-                controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, Modifier.weight(1f))
+                controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, books, includeRecent, Modifier.weight(1f))
             }
         }
     }
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
-    private fun LibraryPager(source: List<Book>, modifier: Modifier) {
+    private fun LibraryPager(source: List<Book>, allBooks: List<Book>, includeRecent: Boolean, modifier: Modifier) {
         BoxWithConstraints(modifier) {
             val landscapeShape = maxWidth > maxHeight * 1.12f
             val minimumCardWidth = if (landscapeShape) 126.dp else 174.dp
-            val columns = floor(((maxWidth + 16.dp) / (minimumCardWidth + 16.dp))).toInt().coerceIn(2, 7)
-            val cardWidth = (maxWidth - 16.dp * (columns - 1)) / columns
-            val gridHeight = (maxHeight - 62.dp).coerceAtLeast(1.dp)
-            val completeCardHeight = cardWidth / .68f + 34.dp
-            val rows = floor(((gridHeight + 10.dp) / (completeCardHeight + 10.dp))).toInt().coerceIn(1, 3)
-            val capacity = columns * rows
-            val activeFilter = source !== books && source.size != books.size
-            val pages = remember(source, books, capacity, activeFilter) {
-                if (activeFilter) presentWorks(source, books).chunked(capacity).mapIndexed { index, values -> LibraryPage("filter-$index", "筛选结果", "第 ${index + 1} 页", values) }
-                else buildLibraryPages(source, books, includeRecent = true)
-            }
+            val columns = ((maxWidth + 16.dp) / (minimumCardWidth + 16.dp)).toInt().coerceIn(2, 7)
+            val pages = remember(source, allBooks, includeRecent) { buildLibraryPages(source, allBooks, includeRecent) }
             if (pages.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("没有符合条件的书籍", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             else {
                 val state = rememberPagerState(pageCount = { pages.size })
+                val pageKeys = remember(pages) { pages.map(LibraryPage::key) }
+                LaunchedEffect(pageKeys) { state.scrollToPage(0) }
                 HorizontalPager(state, Modifier.fillMaxSize(), pageSpacing = 12.dp, key = { pages[it].key }) { index ->
                     val page = pages[index]
                     Column(Modifier.fillMaxSize()) {
                         Text(page.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         Text(page.subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                         Spacer(Modifier.height(10.dp))
-                        LazyVerticalGrid(GridCells.Fixed(columns), Modifier.weight(1f).fillMaxWidth(), userScrollEnabled = false, verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            items(page.items, key = { libraryKey(it) }) { item -> BookCard(item, Modifier) }
+                        LazyVerticalGrid(GridCells.Fixed(columns), Modifier.weight(1f).fillMaxWidth(), userScrollEnabled = true, verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            items(page.items, key = ::libraryKey) { item -> BookCard(item, Modifier) }
                         }
                     }
                 }
