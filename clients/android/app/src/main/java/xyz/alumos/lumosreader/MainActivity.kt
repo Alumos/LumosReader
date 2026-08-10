@@ -45,6 +45,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +85,8 @@ class MainActivity : ComponentActivity() {
     private var banner by mutableStateOf<String?>(null)
     private var scanning by mutableStateOf(false)
     private var books by mutableStateOf<List<Book>>(emptyList())
+    private var detailsBook by mutableStateOf<Book?>(null)
+    private var metadataBusyIds by mutableStateOf<Set<String>>(emptySet())
     private var server by mutableStateOf<ServerInfo?>(null)
     private var stats by mutableStateOf<ReadingStats?>(null)
     private var fonts by mutableStateOf<List<ServerFont>>(emptyList())
@@ -239,6 +243,41 @@ class MainActivity : ComponentActivity() {
                 controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, books, includeRecent, Modifier.weight(1f))
             }
         }
+        detailsBook?.let { MetadataDialog(it) }
+    }
+
+    @Composable
+    private fun MetadataDialog(book: Book) {
+        var favorite by remember(book.id) { mutableStateOf(book.favorite) }
+        var tags by remember(book.id) { mutableStateOf(book.tags.joinToString(", ")) }
+        val busy = book.id in metadataBusyIds
+        AlertDialog(
+            onDismissRequest = { if (!busy) detailsBook = null },
+            title = { Text(book.title) },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(listOf(
+                        "作者" to book.author,
+                        "格式" to book.format.uppercase(),
+                        "书架" to book.shelf,
+                        "分类" to book.category,
+                        "系列" to book.series,
+                        "大小" to formatBytes(book.size.toLong()),
+                        "修改时间" to book.modified,
+                        "阅读进度" to "${(book.progress * 100).toInt()}%",
+                        "阅读时长" to formatDuration(book.readingSeconds.toLong()),
+                    )) { (label, value) -> Text("$label：${value.ifBlank { "—" }}", style = MaterialTheme.typography.bodySmall) }
+                    item { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(favorite, { favorite = it }); Text("收藏") } }
+                    item { OutlinedTextField(tags, { tags = it }, Modifier.fillMaxWidth(), label = { Text("标签") }, supportingText = { Text("用逗号分隔") }) }
+                }
+            },
+            confirmButton = {
+                TextButton({ saveMetadata(book, favorite, tags.split(',', '，').map(String::trim).filter(String::isNotEmpty)) }, enabled = !busy) {
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("保存")
+                }
+            },
+            dismissButton = { TextButton({ detailsBook = null }, enabled = !busy) { Text("取消") } },
+        )
     }
 
     @OptIn(ExperimentalFoundationApi::class)
@@ -274,15 +313,28 @@ class MainActivity : ComponentActivity() {
         val book = when (item) { is LibraryItem.BookEntry -> item.book; is LibraryItem.SeriesEntry -> item.books.first() }
         val title = if (item is LibraryItem.SeriesEntry) item.name else book.title
         val subtitle = if (item is LibraryItem.SeriesEntry) "${item.books.size} 卷" else "${(book.progress * 100).toInt()}% · ${book.author.ifBlank { book.format.uppercase() }}"
+        val allFavorite = item is LibraryItem.SeriesEntry && item.books.all(Book::favorite)
+        val partialFavorite = item is LibraryItem.SeriesEntry && !allFavorite && item.books.any(Book::favorite)
+        val busy = when (item) { is LibraryItem.BookEntry -> book.id in metadataBusyIds; is LibraryItem.SeriesEntry -> item.books.any { it.id in metadataBusyIds } }
         Column(modifier.fillMaxWidth().clickable {
             if (item is LibraryItem.SeriesEntry) { LumosSession.selectedCollection = item.books.sortedBy(Book::fileName); startActivity(Intent(this, SeriesActivity::class.java)) }
             else openBook(book)
         }) {
-            Surface(Modifier.fillMaxWidth().aspectRatio(.68f), shape = LumosShape, border = lumosBorder(einkEnabled), tonalElevation = if (einkEnabled) 0.dp else 1.dp) {
-                Cover(book, Modifier.fillMaxSize())
+            Box(Modifier.fillMaxWidth().aspectRatio(.68f)) {
+                Surface(Modifier.fillMaxSize(), shape = LumosShape, border = lumosBorder(einkEnabled), tonalElevation = if (einkEnabled) 0.dp else 1.dp) {
+                    Cover(book, Modifier.fillMaxSize())
+                }
+                IconButton({
+                    if (item is LibraryItem.SeriesEntry) saveSeriesMetadata(item.books, !allFavorite)
+                    else saveMetadata(book, !book.favorite, book.tags)
+                }, Modifier.align(Alignment.TopEnd).semantics { contentDescription = if (allFavorite || item is LibraryItem.BookEntry && book.favorite) "取消收藏" else "收藏" }, enabled = !busy) {
+                    if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    else Text(when { item is LibraryItem.BookEntry && book.favorite -> "★"; allFavorite -> "★"; partialFavorite -> "◐"; else -> "☆" }, fontSize = 24.sp)
+                }
             }
             Spacer(Modifier.height(5.dp)); Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, lineHeight = 16.sp)
             Spacer(Modifier.height(1.dp)); Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp, lineHeight = 12.sp)
+            if (item is LibraryItem.BookEntry) TextButton({ detailsBook = book }, Modifier.height(30.dp), contentPadding = PaddingValues(0.dp)) { Text("详情", fontSize = 11.sp) }
         }
     }
 
@@ -585,6 +637,33 @@ class MainActivity : ComponentActivity() {
     }
     private fun loadShelves() { loading = true; LumosSession.shelves { result -> loading = false; result.onSuccess { shelves = it; page = AppPage.SHELVES }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun saveShelves(values: List<Bookshelf>) { loading = true; LumosSession.saveShelves(values.filter { it.name.isNotBlank() && it.path.isNotBlank() }) { result -> loading = false; result.onSuccess { banner = "书架已保存，正在重新扫描"; loadBooks() }.onFailure { banner = LumosSession.friendlyError(it) } } }
+    private fun replaceBooks(updated: List<Book>) { val byId = updated.associateBy(Book::id); books = books.map { byId[it.id] ?: it } }
+    private fun saveMetadata(book: Book, favorite: Boolean, tags: List<String>, onDone: () -> Unit = {}) {
+        if (book.id in metadataBusyIds) return
+        metadataBusyIds += book.id
+        LumosSession.saveMetadata(book.id, favorite, tags) { result ->
+            metadataBusyIds -= book.id
+            result.onSuccess { replaceBooks(listOf(it)); detailsBook = null; onDone() }
+                .onFailure { banner = LumosSession.friendlyError(it) }
+        }
+    }
+    private fun saveSeriesMetadata(series: List<Book>, favorite: Boolean) {
+        val ids = series.mapTo(mutableSetOf(), Book::id)
+        if (ids.isEmpty() || ids.any { it in metadataBusyIds }) return
+        metadataBusyIds += ids
+        val updated = mutableListOf<Book>()
+        var remaining = series.size
+        var failure: Throwable? = null
+        series.forEach { book ->
+            LumosSession.saveMetadata(book.id, favorite, book.tags) { result ->
+                result.onSuccess(updated::add).onFailure { if (failure == null) failure = it }
+                if (--remaining == 0) {
+                    metadataBusyIds -= ids
+                    if (failure == null) replaceBooks(updated) else { banner = LumosSession.friendlyError(failure!!); loadBooks(false) }
+                }
+            }
+        }
+    }
     private fun openBook(book: Book) { LumosSession.selectedBook = book; LumosSession.selectedCollection = listOf(book); startActivity(Intent(this, ReaderActivity::class.java)) }
     private fun disconnect() { LumosSession.logout(); prefs.edit().clear().apply(); secureCookie.clear(); LumosSession.clear(); books = emptyList(); page = AppPage.CONNECTION }
     private fun persistCookie() = LumosSession.cookie()?.let(secureCookie::write)
