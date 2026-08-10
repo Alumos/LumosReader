@@ -61,6 +61,13 @@ object LumosSession {
     fun saveShelves(shelves: List<Bookshelf>, callback: (Result<Unit>) -> Unit) =
         withClient(callback) { it.saveShelves(shelves) }
 
+    fun saveMetadata(
+        bookId: String,
+        favorite: Boolean,
+        tags: List<String>,
+        callback: (Result<Book>) -> Unit,
+    ) = withClient(callback) { it.saveMetadata(bookId, favorite, tags) }
+
     fun comicPages(bookId: String, callback: (Result<List<ComicPage>>) -> Unit) =
         withClient(callback) { it.comicPages(bookId) }
 
