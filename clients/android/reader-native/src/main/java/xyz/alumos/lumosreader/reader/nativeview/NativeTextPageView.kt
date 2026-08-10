@@ -12,6 +12,7 @@ import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.MetricAffectingSpan
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.roundToInt
@@ -127,7 +128,7 @@ class NativeTextPageView(context: Context) : View(context) {
         val right = (style.rightPaddingDp * density).roundToInt().coerceAtLeast(0)
         contentLeft = left
         contentRight = right
-        paint.textSize = style.textSizeSp * resources.displayMetrics.scaledDensity
+        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, style.textSizeSp, resources.displayMetrics)
         paint.typeface = style.textTypeface
         paint.color = style.textColor
         paint.letterSpacing = style.letterSpacing

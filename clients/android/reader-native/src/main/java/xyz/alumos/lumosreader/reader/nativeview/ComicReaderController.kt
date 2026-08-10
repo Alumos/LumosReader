@@ -35,7 +35,7 @@ class ComicReaderController(
             result.onSuccess {
                 if (closed.get()) return@onSuccess
                 pages = it
-                requested = ((pages.size - 1) * book.progress).toInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                requested = restorePagePosition(book.locator, book.progress, pages.size) ?: 0
                 Log.i("LumosComic", "manifest pages=${pages.size} initial=$requested")
                 show(requested)
             }.onFailure { Log.e("LumosComic", "manifest failed", it) }
@@ -87,7 +87,7 @@ class ComicReaderController(
         view.swapPage(bitmap, direction)
         Log.i("LumosComic", "commit target=$target display=${target + 1}/${pages.size}")
         eink.onPageTurn(view)
-        val position = if (pages.size <= 1) 1.0 else target.toDouble() / (pages.size - 1)
+        val position = pageProgress(target, pages.size)
         LumosSession.saveProgress(book.id, position, target.toString())
         onPosition(target + 1, pages.size)
     }

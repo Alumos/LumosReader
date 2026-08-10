@@ -10,6 +10,8 @@ private fun book(
     category: String = "爱情",
     series: String = "",
     progressTime: String = "",
+    favorite: Boolean = false,
+    tags: List<String> = emptyList(),
 ) = Book(
     id = id,
     title = id,
@@ -28,13 +30,20 @@ private fun book(
     progress = 0.0,
     locator = "",
     progressTime = progressTime,
-    favorite = false,
-    tags = emptyList(),
+    favorite = favorite,
+    tags = tags,
     readingSeconds = 0u,
     coverUrl = "",
 )
 
 class LibraryModelTest {
+    @Test
+    fun favoriteMarkerDistinguishesAllStates() {
+        assertEquals("★", favoriteMarker(true, false))
+        assertEquals("◐", favoriteMarker(false, true))
+        assertEquals("☆", favoriteMarker(false, false))
+    }
+
     @Test
     fun separatesBookAndComicPagesWithTheSameCategory() {
         val pages = buildLibraryPages(
@@ -68,5 +77,13 @@ class LibraryModelTest {
 
         val series = recentPage.items.single() as LibraryItem.SeriesEntry
         assertEquals(listOf("v2", "v1"), series.books.map(Book::id))
+    }
+
+    @Test
+    fun selectedDetailsBookRebindsToRefreshedServerBook() {
+        val selected = book("book")
+        val refreshed = book("book", favorite = true, tags = listOf("待读"))
+
+        assertEquals(refreshed, canonicalBook(listOf(refreshed), selected))
     }
 }

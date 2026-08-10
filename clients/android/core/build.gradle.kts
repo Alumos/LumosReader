@@ -1,7 +1,12 @@
+import com.android.build.gradle.tasks.ExtractAnnotations
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.library")
-    kotlin("android")
 }
+
+val rustDirectory = rootProject.layout.projectDirectory.dir("rust")
+val generatedBindings = layout.buildDirectory.dir("generated/uniffi")
 
 android {
     namespace = "xyz.alumos.lumosreader.core"
@@ -11,8 +16,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
-    sourceSets["main"].java.srcDir(layout.buildDirectory.dir("generated/uniffi"))
+    sourceSets {
+        named("main") {
+            kotlin.directories.add(generatedBindings.get().asFile.absolutePath)
+        }
+    }
     lint {
         // UniFFI's generated compatibility helper probes java.lang.ref.Cleaner at
         // runtime and safely falls back on Android versions below API 33.
@@ -20,10 +28,7 @@ android {
     }
 }
 
-val rustDirectory = rootProject.layout.projectDirectory.dir("rust")
-val generatedBindings = layout.buildDirectory.dir("generated/uniffi")
-
-val generateUniFfiBindings by tasks.registering(Exec::class) {
+val generateUniFfiBindings = tasks.register<Exec>("generateUniFfiBindings") {
     inputs.files(
         rustDirectory.file("src/lumos_core.udl"),
         rustDirectory.file("src/lib.rs"),
@@ -42,6 +47,17 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     dependsOn(generateUniFfiBindings)
 }
 
+tasks.withType<ExtractAnnotations>().configureEach {
+    dependsOn(generateUniFfiBindings)
+}
+
 dependencies {
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+    testImplementation("junit:junit:4.13.2")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
 }

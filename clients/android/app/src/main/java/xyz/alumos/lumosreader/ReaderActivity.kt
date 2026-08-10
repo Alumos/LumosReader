@@ -58,6 +58,11 @@ import xyz.alumos.lumosreader.reader.nativeview.EInkControllers
 import xyz.alumos.lumosreader.reader.nativeview.LocalBookParser
 import xyz.alumos.lumosreader.reader.nativeview.NativeDocument
 import xyz.alumos.lumosreader.reader.nativeview.NativeTextPageView
+import xyz.alumos.lumosreader.reader.nativeview.pageProgress
+import xyz.alumos.lumosreader.reader.nativeview.restoreChapterPosition
+import xyz.alumos.lumosreader.reader.nativeview.restorePagePosition
+import xyz.alumos.lumosreader.reader.nativeview.seekChapterPosition
+import xyz.alumos.lumosreader.reader.nativeview.seekPagePosition
 import uniffi.lumos_core.Book
 import java.io.File
 import java.util.LinkedHashMap
@@ -92,6 +97,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     private val fixedPageLoading = mutableSetOf<Int>()
     private var chapter = 0
     private var currentProgress = 0.0
+    private var currentLocator = ""
     private var startedAt = 0L
     private var composeChrome by mutableStateOf(false)
     private var composeStatus by mutableStateOf("")
@@ -114,6 +120,8 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         super.onCreate(savedInstanceState)
         openTrace("activity created")
         settings = settingsStore.load(einkMode)
+        currentProgress = book.progress.coerceIn(0.0, 1.0)
+        currentLocator = book.locator
         window.statusBarColor = Color.WHITE; window.navigationBarColor = Color.WHITE
         stage = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
         setContent { ReaderComposeShell() }
@@ -175,7 +183,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                         val progressInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                         Slider(
                             value = composeProgress.toFloat(),
-                            onValueChange = { composeProgress = it.toDouble(); seekTo(it.toDouble()) },
+                            onValueChange = { composeProgress = it.toDouble(); seekTo(it.toDouble(), locator = "") },
                             onValueChangeFinished = ::saveCurrentProgress,
                             modifier = Modifier.fillMaxWidth(.82f).height(26.dp).align(Alignment.CenterHorizontally),
                             interactionSource = progressInteraction,
@@ -401,7 +409,8 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         val view = BitmapPageView(this).also { pageView = it; it.setPageAnimation(activeAnimation()) }
         stage.addView(view, FrameLayout.LayoutParams(-1, -1))
         val controller = ComicReaderController(book, view, eink) { current, total ->
-            currentProgress = if (total <= 1) 1.0 else (current - 1).toDouble() / (total - 1); composeProgress = currentProgress; composeStatus = "第 $current 页 · 共 $total 页"
+            currentProgress = pageProgress(current - 1, total); composeProgress = currentProgress; composeStatus = "第 $current 页 · 共 $total 页"
+            currentLocator = (current - 1).toString()
         }
         comic = controller
         view.onPrevious = controller::previous
@@ -432,8 +441,8 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         }.onFailure { part.delete(); showFailure(LumosSession.friendlyError(it)) } }
     }
 
-    private fun attachPdf(controller: PdfController) { pdf = controller; pageView?.onPrevious = controller::previous; pageView?.onNext = controller::next; controller.show((book.progress * (controller.count - 1)).toInt()) }
-    private fun savePdfPosition(current: Int, total: Int) { currentProgress = if (total <= 1) 1.0 else (current - 1).toDouble() / (total - 1); composeProgress = currentProgress; composeStatus = "$current / $total"; LumosSession.saveProgress(book.id, currentProgress, (current - 1).toString()) }
+    private fun attachPdf(controller: PdfController) { pdf = controller; pageView?.onPrevious = controller::previous; pageView?.onNext = controller::next; controller.show(restorePagePosition(book.locator, book.progress, controller.count) ?: 0) }
+    private fun savePdfPosition(current: Int, total: Int) { currentProgress = pageProgress(current - 1, total); currentLocator = (current - 1).toString(); composeProgress = currentProgress; composeStatus = "$current / $total"; LumosSession.saveProgress(book.id, currentProgress, currentLocator) }
 
     private fun openDocument() {
         val view = NativeTextPageView(this).also { textView = it; applyTextSettings(it) }
@@ -510,8 +519,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         val imageEntry = item.imageEntry
         if (imageEntry != null) {
             textView?.visibility = View.GONE; documentImageView?.visibility = View.VISIBLE
-            currentProgress = chapter.toDouble() / doc.chapters.size.coerceAtLeast(1)
-            composeProgress = currentProgress; composeStatus = "第 ${chapter + 1} 页 · 共 ${doc.chapters.size} 页"
+            composeStatus = "第 ${chapter + 1} 页 · 共 ${doc.chapters.size} 页"
             showFixedPage(doc, requestedChapter, imageEntry, direction)
         } else {
             documentImageView?.visibility = View.GONE; textView?.visibility = View.VISIBLE
@@ -538,6 +546,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         fixedPageCache.remove(target)?.let { bitmap ->
             Log.i("LumosComic", "fixed memory hit target=$target")
             documentImageView?.swapPage(bitmap, direction)
+            updateFixedPageProgress(doc, target)
             preloadFixedAround(doc, target)
             return
         }
@@ -546,10 +555,20 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             if (fixedPageGeneration.get() != run || chapter != target) bitmap.recycle()
             else {
                 documentImageView?.swapPage(bitmap, direction)
+                updateFixedPageProgress(doc, target)
+                composeStatus = "第 ${target + 1} 页 · 共 ${doc.chapters.size} 页"
                 Log.i("LumosComic", "fixed commit target=$target display=${target + 1}/${doc.chapters.size}")
                 preloadFixedAround(doc, target)
             }
         }.onFailure { showFailure(it.message ?: "无法解码图片页") } }) { decodeFixedPage(doc, target) }
+    }
+
+    private fun updateFixedPageProgress(doc: NativeDocument, target: Int) {
+        currentProgress = pageProgress(target, doc.chapters.size)
+        currentLocator = target.toString()
+        composeProgress = currentProgress
+        composeStatus = "${target + 1} / ${doc.chapters.size}"
+        LumosSession.saveProgress(book.id, currentProgress, currentLocator)
     }
 
     private fun preloadFixedAround(doc: NativeDocument, current: Int) {
@@ -579,14 +598,15 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         val chapters = document?.chapters?.size ?: 1
         val pageFraction = if (total <= 1) 0.0 else page.toDouble() / (total - 1)
         currentProgress = (chapter + pageFraction) / chapters
+        currentLocator = "$chapter:$pageFraction"
         composeProgress = currentProgress
         composeStatus = "第 ${chapter + 1}/$chapters 章 · ${document?.chapters?.getOrNull(chapter)?.title.orEmpty()} · 本章 ${page + 1}/$total 页"
-        LumosSession.saveProgress(book.id, currentProgress, "$chapter:$pageFraction")
+        LumosSession.saveProgress(book.id, currentProgress, currentLocator)
     }
 
     private fun previous() { textView?.let { if (document?.chapters?.getOrNull(chapter)?.imageEntry != null) { if (chapter > 0) showChapter(chapter - 1, 1.0) } else if (it.page > 0) it.previous() else if (chapter > 0) showChapter(chapter - 1, 1.0) } ?: (comic?.previous() ?: pdf?.previous()) }
     private fun next() { textView?.let { if (document?.chapters?.getOrNull(chapter)?.imageEntry != null) { if (chapter + 1 < (document?.chapters?.size ?: 0)) showChapter(chapter + 1) } else it.next() } ?: (comic?.next() ?: pdf?.next()) }
-    private fun seekTo(value: Double) { textView?.let { val count = document?.chapters?.size ?: 1; val exact = value * count; showChapter(exact.toInt().coerceAtMost(count - 1), exact % 1) } ?: pdf?.show((value * ((pdf?.count ?: 1) - 1)).toInt()) }
+    private fun seekTo(value: Double, locator: String = book.locator) { textView?.let { val count = document?.chapters?.size ?: 1; if (book.fixedLayout) showChapter((if (locator.isBlank()) seekPagePosition(value, count) else restorePagePosition(locator, value, count)) ?: 0) else { val position = if (locator.isBlank()) seekChapterPosition(value, count) else restoreChapterPosition(locator, value, count); showChapter(position.chapter, position.fraction) } } ?: pdf?.let { controller -> controller.show((if (locator.isBlank()) seekPagePosition(value, controller.count) else restorePagePosition(locator, value, controller.count)) ?: 0) } }
 
     private fun openTrace(message: String) {
         Log.i("LumosOpen", "+${SystemClock.elapsedRealtime() - openStartedAt}ms $message book=${book.id}")
@@ -642,7 +662,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
 
     private fun showFailure(message: String) { stage.removeAllViews(); stage.addView(TextView(this).apply { text = "$message\n\n返回书库"; gravity = Gravity.CENTER; textSize = 16f; setTextColor(Color.BLACK); setOnClickListener { finish() } }, FrameLayout.LayoutParams(-1, -1)) }
     private fun activeAnimation() = if (einkMode) "none" else settings.animation
-    private fun saveCurrentProgress() = LumosSession.saveProgress(book.id, currentProgress)
+    private fun saveCurrentProgress() = LumosSession.saveProgress(book.id, currentProgress, currentLocator, immediate = true)
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean = when (keyCode) {
         KeyEvent.KEYCODE_VOLUME_UP -> { previous(); true }

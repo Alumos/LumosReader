@@ -44,6 +44,15 @@ internal fun buildLibraryPages(
     return pages
 }
 
+internal fun canonicalBook(books: List<Book>, selected: Book?): Book? =
+    selected?.let { target -> books.firstOrNull { it.id == target.id } }
+
+internal fun favoriteMarker(favorite: Boolean, partial: Boolean): String = when {
+    favorite -> "★"
+    partial -> "◐"
+    else -> "☆"
+}
+
 internal fun libraryKey(item: LibraryItem) = when (item) {
     is LibraryItem.BookEntry -> "b:${item.book.id}"
     is LibraryItem.SeriesEntry -> "s:${item.name}:${item.books.firstOrNull()?.id}"

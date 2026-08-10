@@ -16,11 +16,68 @@ import uniffi.lumos_core.createClient
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+internal data class ProgressUpdate(
+    val position: Double,
+    val locator: String,
+    val callback: ((Result<Unit>) -> Unit)? = null,
+)
+
+internal class ProgressUpdateQueue {
+    private val pending = mutableMapOf<String, ProgressUpdate>()
+    private val callbacks = mutableMapOf<String, MutableList<(Result<Unit>) -> Unit>>()
+    private val inFlight = mutableSetOf<String>()
+
+    @Synchronized
+    fun offer(bookId: String, update: ProgressUpdate) {
+        update.callback?.let { callbacks.getOrPut(bookId, ::mutableListOf).add(it) }
+        pending[bookId] = update.copy(callback = null)
+    }
+
+    @Synchronized
+    fun take(bookId: String): ProgressUpdate? {
+        val update = pending.remove(bookId) ?: return null
+        val waiting = callbacks.remove(bookId).orEmpty()
+        return if (waiting.isEmpty()) update else update.copy(callback = { result -> waiting.forEach { it(result) } })
+    }
+
+    @Synchronized
+    fun has(bookId: String): Boolean = bookId in pending
+
+    @Synchronized
+    fun bookIds(): Set<String> = pending.keys.toSet()
+
+    @Synchronized
+    fun claim(bookId: String): Boolean = inFlight.add(bookId)
+
+    @Synchronized
+    fun release(bookId: String) { inFlight.remove(bookId) }
+
+    @Synchronized
+    fun finish(bookId: String): Boolean {
+        if (has(bookId)) return false
+        release(bookId)
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        pending.clear()
+        callbacks.clear()
+        inFlight.clear()
+    }
+}
+
 object LumosSession {
     private val main = Handler(Looper.getMainLooper())
     private val io: ExecutorService = Executors.newFixedThreadPool(3) { runnable ->
         Thread(runnable, "lumos-io").apply { priority = Thread.NORM_PRIORITY - 1 }
     }
+    private val progressIo: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lumos-progress").apply { priority = Thread.NORM_PRIORITY - 1 }
+    }
+    private val progressLock = Any()
+    private var progressQueue = ProgressUpdateQueue()
+    private val progressFlushes = mutableMapOf<String, Runnable>()
 
     @Volatile
     var client: ApiClient? = null
@@ -36,7 +93,7 @@ object LumosSession {
         task(callback) {
             val candidate = createClient(address, cookie)
             val result = candidate.discover() to candidate.session()
-            client = candidate
+            synchronized(progressLock) { client = candidate }
             result
         }
     }
@@ -46,8 +103,6 @@ object LumosSession {
     fun books(callback: (Result<List<Book>>) -> Unit) = withClient(callback) { it.books() }
 
     fun scan(callback: (Result<Unit>) -> Unit) = withClient(callback) { it.scan() }
-
-    fun logout(callback: (Result<Unit>) -> Unit = {}) = withClient(callback) { it.logout() }
 
     fun stats(callback: (Result<ReadingStats>) -> Unit) = withClient(callback) { it.stats() }
 
@@ -99,9 +154,48 @@ object LumosSession {
         }
     }
 
-    fun saveProgress(bookId: String, position: Double, locator: String = "", callback: ((Result<Unit>) -> Unit)? = null) {
-        val client = client ?: return
-        task(callback ?: {}) { client.saveProgress(bookId, position.coerceIn(0.0, 1.0), locator); Unit }
+    fun saveProgress(
+        bookId: String,
+        position: Double,
+        locator: String = "",
+        callback: ((Result<Unit>) -> Unit)? = null,
+        immediate: Boolean = false,
+    ) {
+        val scheduled = synchronized(progressLock) {
+            val session = client ?: return@synchronized null
+            val queue = progressQueue
+            synchronized(queue) {
+                queue.offer(bookId, ProgressUpdate(position.coerceIn(0.0, 1.0), locator, callback))
+            }
+            progressFlushes.remove(bookId)?.let(main::removeCallbacks)
+            val flush = Runnable { flushProgress(bookId, queue, session) }
+            progressFlushes[bookId] = flush
+            Triple(queue, session, flush)
+        } ?: return
+        val (queue, session, flush) = scheduled
+        if (immediate) flushProgress(bookId, queue, session) else main.postDelayed(flush, PROGRESS_DEBOUNCE_MS)
+    }
+
+    private fun flushProgress(bookId: String, queue: ProgressUpdateQueue, session: ApiClient) {
+        synchronized(progressLock) {
+            if (progressQueue !== queue) return
+            progressFlushes.remove(bookId)?.let(main::removeCallbacks)
+            if (synchronized(queue) { queue.has(bookId) && queue.claim(bookId) }) {
+                progressIo.execute { drainProgress(bookId, queue, session) }
+            }
+        }
+    }
+
+    private fun drainProgress(bookId: String, queue: ProgressUpdateQueue, session: ApiClient) {
+        while (true) {
+            val update = synchronized(queue) { queue.take(bookId) }
+            if (update == null) {
+                if (synchronized(queue) { queue.finish(bookId) }) return
+                continue
+            }
+            val result = runCatching { session.saveProgress(bookId, update.position, update.locator); Unit }
+            update.callback?.let { callback -> main.post { callback(result) } }
+        }
     }
 
     fun addReadingTime(bookId: String, seconds: Int) {
@@ -111,7 +205,31 @@ object LumosSession {
 
     fun cookie(): String? = client?.sessionCookie()
 
-    fun clear() { client = null }
+    fun disconnect(callback: (Result<Unit>) -> Unit = {}) {
+        val detached = synchronized(progressLock) {
+            val queue = progressQueue
+            val session = client
+            progressFlushes.values.forEach(main::removeCallbacks)
+            progressFlushes.clear()
+            progressQueue = ProgressUpdateQueue()
+            client = null
+            queue to session
+        }
+        val (queue, session) = detached
+        if (session == null) {
+            queue.clear()
+            callback(Result.success(Unit))
+            return
+        }
+        progressIo.execute {
+            synchronized(queue) { queue.bookIds() }.forEach { bookId ->
+                if (synchronized(queue) { queue.claim(bookId) }) drainProgress(bookId, queue, session)
+            }
+            val result = runCatching { session.logout(); Unit }
+            queue.clear()
+            main.post { callback(result) }
+        }
+    }
 
     fun <T> task(callback: (Result<T>) -> Unit, block: () -> T) {
         io.execute {
@@ -138,4 +256,6 @@ object LumosSession {
         is LumosException.Io -> "读取本地数据失败"
         else -> error.message ?: "发生未知错误"
     }
+
+    private const val PROGRESS_DEBOUNCE_MS = 250L
 }

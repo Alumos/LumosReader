@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -243,13 +244,14 @@ class MainActivity : ComponentActivity() {
                 controls(); Spacer(Modifier.height(14.dp)); LibraryPager(filtered, books, includeRecent, Modifier.weight(1f))
             }
         }
-        detailsBook?.let { MetadataDialog(it) }
+        val currentDetailsBook = detailsBook?.let { canonicalBook(books, it) }
+        if (currentDetailsBook != null) MetadataDialog(currentDetailsBook)
     }
 
     @Composable
     private fun MetadataDialog(book: Book) {
-        var favorite by remember(book.id) { mutableStateOf(book.favorite) }
-        var tags by remember(book.id) { mutableStateOf(book.tags.joinToString(", ")) }
+        var favorite by remember(book.id, book.favorite) { mutableStateOf(book.favorite) }
+        var tags by remember(book.id, book.tags) { mutableStateOf(book.tags.joinToString(", ")) }
         val busy = book.id in metadataBusyIds
         AlertDialog(
             onDismissRequest = { if (!busy) detailsBook = null },
@@ -315,6 +317,7 @@ class MainActivity : ComponentActivity() {
         val subtitle = if (item is LibraryItem.SeriesEntry) "${item.books.size} 卷" else "${(book.progress * 100).toInt()}% · ${book.author.ifBlank { book.format.uppercase() }}"
         val allFavorite = item is LibraryItem.SeriesEntry && item.books.all(Book::favorite)
         val partialFavorite = item is LibraryItem.SeriesEntry && !allFavorite && item.books.any(Book::favorite)
+        val markedFavorite = allFavorite || item is LibraryItem.BookEntry && book.favorite
         val busy = when (item) { is LibraryItem.BookEntry -> book.id in metadataBusyIds; is LibraryItem.SeriesEntry -> item.books.any { it.id in metadataBusyIds } }
         Column(modifier.fillMaxWidth().clickable {
             if (item is LibraryItem.SeriesEntry) { LumosSession.selectedCollection = item.books.sortedBy(Book::fileName); startActivity(Intent(this, SeriesActivity::class.java)) }
@@ -324,12 +327,26 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize(), shape = LumosShape, border = lumosBorder(einkEnabled), tonalElevation = if (einkEnabled) 0.dp else 1.dp) {
                     Cover(book, Modifier.fillMaxSize())
                 }
-                IconButton({
-                    if (item is LibraryItem.SeriesEntry) saveSeriesMetadata(item.books, !allFavorite)
-                    else saveMetadata(book, !book.favorite, book.tags)
-                }, Modifier.align(Alignment.TopEnd).semantics { contentDescription = if (allFavorite || item is LibraryItem.BookEntry && book.favorite) "取消收藏" else "收藏" }, enabled = !busy) {
-                    if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    else Text(when { item is LibraryItem.BookEntry && book.favorite -> "★"; allFavorite -> "★"; partialFavorite -> "◐"; else -> "☆" }, fontSize = 24.sp)
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(42.dp)
+                        .background(if (einkEnabled) Color.Black else Color.Black.copy(alpha = .62f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    IconButton({
+                        if (!busy) {
+                            if (item is LibraryItem.SeriesEntry) saveSeriesMetadata(item.books, !allFavorite)
+                            else saveMetadata(book, !book.favorite, book.tags)
+                        }
+                    }, Modifier.fillMaxSize().semantics { contentDescription = if (busy) "保存中" else if (markedFavorite) "取消收藏" else "收藏" }, enabled = true) {
+                        if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                        else Text(
+                            favoriteMarker(markedFavorite, partialFavorite),
+                            color = if (einkEnabled) Color.White else if (markedFavorite || partialFavorite) Color(0xFFFFE600) else Color.White,
+                            fontSize = 24.sp,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(5.dp)); Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, lineHeight = 16.sp)
@@ -466,7 +483,7 @@ class MainActivity : ComponentActivity() {
             val installed = local != null
             var progress by remember(fontKey(name)) { mutableIntStateOf(-1) }
             Card(border = lumosBorder(einkEnabled)) { Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Aa", style = MaterialTheme.typography.headlineSmall); Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold, maxLines = 1); Text(when { remote == null -> "本地字体 · ${formatBytes(local?.size ?: 0)}"; installed -> "云端字体 · 本地已存在 · ${formatBytes(local!!.size)}"; else -> "云端字体 · 未下载 · ${formatBytes(remote.size.toLong())}" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Text("Aa", style = MaterialTheme.typography.headlineSmall); Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold, maxLines = 1); Text(when { remote == null -> "本地字体 · ${formatBytes(local?.size ?: 0)}"; installed -> "云端字体 · 本地已存在 · ${formatBytes(local.size)}"; else -> "云端字体 · 未下载 · ${formatBytes(remote.size.toLong())}" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (progress >= 0) CircularProgressIndicator({ progress / 100f }, Modifier.size(38.dp))
                 else if (installed) TextButton({ storage.delete(local.name); refreshLocalFonts() }) { Text("删除") }
                 else TextButton({ remote?.let { serverFont -> progress = 0; LumosSession.bytesWithProgress(serverFont.url, serverFont.size.toLong(), { progress = it }) { result -> result.onSuccess { storage.save(name, it); refreshLocalFonts(); progress = -1 }.onFailure { progress = -1; banner = LumosSession.friendlyError(it) } } } }) { Text("下载") }
@@ -571,7 +588,7 @@ class MainActivity : ComponentActivity() {
         LumosSession.connect(address, cookie) { result -> loading = false; result.onSuccess { (info, session) -> server = info; prefs.edit().putString("address", LumosSession.client?.baseUrl()).apply(); if (session.authenticated || !info.authRequired) { persistCookie(); loadBooks() } else page = AppPage.LOGIN }.onFailure { page = AppPage.CONNECTION; error = (if (automatic) "上次的服务器暂时无法连接：" else "") + LumosSession.friendlyError(it) } }
     }
     private fun login(password: String) { loading = true; LumosSession.login(password) { result -> loading = false; result.onSuccess { persistCookie(); loadBooks() }.onFailure { error = LumosSession.friendlyError(it) } } }
-    private fun loadBooks(scanAfter: Boolean = true) { loading = true; LumosSession.books { result -> loading = false; result.onSuccess { books = it; page = AppPage.LIBRARY; scheduleRecentIndexWarmup(it); refreshFonts(); if (scanAfter && !autoScanStarted) { autoScanStarted = true; scanLibrary() } }.onFailure { error = LumosSession.friendlyError(it); if (books.isNotEmpty()) page = AppPage.LIBRARY else page = AppPage.CONNECTION } } }
+    private fun loadBooks(scanAfter: Boolean = true) { loading = true; LumosSession.books { result -> loading = false; result.onSuccess { updateBookList(it); page = AppPage.LIBRARY; scheduleRecentIndexWarmup(it); refreshFonts(); if (scanAfter && !autoScanStarted) { autoScanStarted = true; scanLibrary() } }.onFailure { error = LumosSession.friendlyError(it); if (books.isNotEmpty()) page = AppPage.LIBRARY else page = AppPage.CONNECTION } } }
 
     private fun scheduleRecentIndexWarmup(values: List<Book>) {
         indexWarmup?.let(warmupHandler::removeCallbacks)
@@ -614,7 +631,7 @@ class MainActivity : ComponentActivity() {
             ReleaseInfo(requireNotNull(extractVersion(tag)) { "无法识别 Release 版本：$tag" }, json.getString("html_url"))
         } finally { connection.disconnect() }
     }
-    private fun scanLibrary() { if (scanning) return; scanning = true; val known = books.map(Book::id).toSet(); LumosSession.scan { result -> result.onSuccess { LumosSession.books { refreshed -> scanning = false; refreshed.onSuccess { updated -> val added = updated.count { it.id !in known }; val removed = books.count { old -> updated.none { it.id == old.id } }; books = updated; banner = if (added + removed == 0) "扫描完成，书库已经是最新" else "扫描完成：新增 $added 本，移除 $removed 本" }.onFailure { banner = LumosSession.friendlyError(it) } } }.onFailure { scanning = false; banner = LumosSession.friendlyError(it) } } }
+    private fun scanLibrary() { if (scanning) return; scanning = true; val known = books.map(Book::id).toSet(); LumosSession.scan { result -> result.onSuccess { LumosSession.books { refreshed -> scanning = false; refreshed.onSuccess { updated -> val added = updated.count { it.id !in known }; val removed = books.count { old -> updated.none { it.id == old.id } }; updateBookList(updated); banner = if (added + removed == 0) "扫描完成，书库已经是最新" else "扫描完成：新增 $added 本，移除 $removed 本" }.onFailure { banner = LumosSession.friendlyError(it) } } }.onFailure { scanning = false; banner = LumosSession.friendlyError(it) } } }
     private fun loadStats() { loading = true; LumosSession.stats { result -> loading = false; result.onSuccess { stats = it; page = AppPage.STATS }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun refreshFonts() {
         refreshLocalFonts()
@@ -637,7 +654,8 @@ class MainActivity : ComponentActivity() {
     }
     private fun loadShelves() { loading = true; LumosSession.shelves { result -> loading = false; result.onSuccess { shelves = it; page = AppPage.SHELVES }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun saveShelves(values: List<Bookshelf>) { loading = true; LumosSession.saveShelves(values.filter { it.name.isNotBlank() && it.path.isNotBlank() }) { result -> loading = false; result.onSuccess { banner = "书架已保存，正在重新扫描"; loadBooks() }.onFailure { banner = LumosSession.friendlyError(it) } } }
-    private fun replaceBooks(updated: List<Book>) { val byId = updated.associateBy(Book::id); books = books.map { byId[it.id] ?: it } }
+    private fun updateBookList(values: List<Book>) { books = values; detailsBook = canonicalBook(values, detailsBook) }
+    private fun replaceBooks(updated: List<Book>) { val byId = updated.associateBy(Book::id); updateBookList(books.map { byId[it.id] ?: it }) }
     private fun saveMetadata(book: Book, favorite: Boolean, tags: List<String>, onDone: () -> Unit = {}) {
         if (book.id in metadataBusyIds) return
         metadataBusyIds += book.id
@@ -659,13 +677,13 @@ class MainActivity : ComponentActivity() {
                 result.onSuccess(updated::add).onFailure { if (failure == null) failure = it }
                 if (--remaining == 0) {
                     metadataBusyIds -= ids
-                    if (failure == null) replaceBooks(updated) else { banner = LumosSession.friendlyError(failure!!); loadBooks(false) }
+                    if (failure == null) replaceBooks(updated) else failure.let { error -> banner = LumosSession.friendlyError(error); loadBooks(false) }
                 }
             }
         }
     }
     private fun openBook(book: Book) { LumosSession.selectedBook = book; LumosSession.selectedCollection = listOf(book); startActivity(Intent(this, ReaderActivity::class.java)) }
-    private fun disconnect() { LumosSession.logout(); prefs.edit().clear().apply(); secureCookie.clear(); LumosSession.clear(); books = emptyList(); page = AppPage.CONNECTION }
+    private fun disconnect() { LumosSession.disconnect(); prefs.edit().clear().apply(); secureCookie.clear(); updateBookList(emptyList()); page = AppPage.CONNECTION }
     private fun persistCookie() = LumosSession.cookie()?.let(secureCookie::write)
     private fun uploadFont(uri: Uri) { val name = queryDisplayName(uri); if (name.substringAfterLast('.', "").lowercase() !in FontStorage.EXTENSIONS) { banner = "仅支持 TTF、OTF、WOFF 和 WOFF2 字体"; return }; val temporary = File.createTempFile("lumos-font-", ".${name.substringAfterLast('.')}", cacheDir); runCatching { contentResolver.openInputStream(uri)!!.use { input -> temporary.outputStream().use(input::copyTo) } }.onFailure { banner = "无法读取字体" }.onSuccess { loading = true; LumosSession.uploadFont(temporary.absolutePath, name) { result -> temporary.delete(); loading = false; result.onSuccess { banner = "字体已上传"; loadFonts() }.onFailure { banner = LumosSession.friendlyError(it) } } } }
     private fun queryDisplayName(uri: Uri): String { contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) return it.getString(0).substringAfterLast('/').substringAfterLast('\\') }; return "font.ttf" }
