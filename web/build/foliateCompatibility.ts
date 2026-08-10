@@ -1,5 +1,9 @@
 import type { Plugin } from "vite";
 
+export function withoutUnsafeSandboxPair(code: string) {
+  return code.replace(/allow-scripts\s+allow-same-origin|allow-same-origin\s+allow-scripts/g, "allow-same-origin");
+}
+
 // foliate-js uses blob URLs for section iframes. Android WebView can leave a
 // sandboxed blob iframe waiting forever; browsers such as Via also hide the
 // usual `; wv)` UA token. Use Android itself as the capability signal and feed
@@ -32,7 +36,7 @@ export function foliateCompatibility(): Plugin {
         if (!code.includes(from)) throw new Error(`foliate-js compatibility patch is stale: ${id}`);
         code = code.replace(from, to);
       }
-      return code;
+      return withoutUnsafeSandboxPair(code);
     },
   };
 }
