@@ -124,6 +124,20 @@ function App() {
     }
   }, [loadBooks]);
 
+  const toggleBookFavorite = useCallback(async (book: Book) => {
+    setError("");
+    try {
+      const updated = await api<Book>(`/api/books/${book.id}/metadata`, {
+        method: "PUT",
+        body: JSON.stringify({ favorite: !book.favorite, tags: book.tags ?? [] }),
+      });
+      setBooks((current) => current.map((item) => item.id === updated.id ? updated : item));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "收藏保存失败");
+      await loadBooks().catch(() => undefined);
+    }
+  }, [loadBooks]);
+
   useEffect(() => {
     if (!books.length || reading) return;
     const requested = new URLSearchParams(window.location.search).get("open");
@@ -247,7 +261,7 @@ function App() {
             {error && <p className="page-error">{error}</p>}
             {visibleBooks.length ? <div className={`book-grid ${viewMode}`}>
               {series.map((group, index) => <SeriesShelf key={seriesKey(group[0])} books={group} favoriteBooks={seriesLookup.get(seriesKey(group[0])) ?? group} index={index} onOpen={() => setSeriesOpen(seriesLookup.get(seriesKey(group[0])) ?? group)} onFavorite={toggleSeriesFavorite} />)}
-              {standalone.map((book, index) => <BookCard key={book.id} book={book} index={series.length + index} onOpen={() => setReading(book)} onDetails={() => setDetails(book)} viewMode={viewMode} />)}
+              {standalone.map((book, index) => <BookCard key={book.id} book={book} index={series.length + index} onOpen={() => setReading(book)} onDetails={() => setDetails(book)} onFavorite={() => toggleBookFavorite(book)} viewMode={viewMode} />)}
             </div> : (
               <div className="empty-library"><BookOpen size={32} /><h3>{section.kind === "recent" ? "还没有阅读记录" : "这里还没有书"}</h3><p>{section.kind === "recent" ? "打开一本书后，它会出现在这里。" : "检查书架目录后重新扫描。"}</p></div>
             )}
@@ -349,12 +363,19 @@ function VolumePicker({ books, onClose, onOpen }: { books: Book[]; onClose: () =
   </div>;
 }
 
-function BookCard({ book, index, onOpen, onDetails, viewMode }: { book: Book; index: number; onOpen: () => void; onDetails: () => void; viewMode: ViewMode }) {
+function BookCard({ book, index, onOpen, onDetails, onFavorite, viewMode }: { book: Book; index: number; onOpen: () => void; onDetails: () => void; onFavorite: () => Promise<void>; viewMode: ViewMode }) {
+  const [busy, setBusy] = useState(false);
+  const toggleFavorite = async (event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    setBusy(true);
+    try { await onFavorite(); } finally { setBusy(false); }
+  };
   return <article className={`book-card ${viewMode}`} style={{ "--delay": `${Math.min(index, 12) * 35}ms` } as CSSProperties}>
     <button className="book-card-main" onClick={onOpen} aria-label={`打开${book.title}`}>
-      <div className={`cover ${coverColor(index)}`}><BookCover book={book} /><span>{book.title.slice(0, 1)}</span><small>{book.format.toUpperCase()}</small>{book.favorite && <Star className="favorite-mark" size={15} fill="currentColor" />}</div>
+      <div className={`cover ${coverColor(index)}`}><BookCover book={book} /><span>{book.title.slice(0, 1)}</span><small>{book.format.toUpperCase()}</small></div>
       <div className="book-meta"><h3 title={book.title}>{book.title}</h3><p>{book.author || formatSize(book.size)}</p>{book.progress > 0 && <div className="progress thin"><i style={{ width: `${book.progress * 100}%` }} /></div>}{viewMode === "list" && book.tags?.length ? <small className="book-tags">{book.tags.join(" · ")}</small> : null}</div>
     </button>
+    <button className="book-favorite" aria-label={book.favorite ? `取消收藏${book.title}` : `收藏${book.title}`} aria-pressed={book.favorite} disabled={busy} onClick={toggleFavorite}><Star size={16} fill={book.favorite ? "currentColor" : "none"} /></button>
     <button className="book-card-details" aria-label={`查看${book.title}详情`} onClick={onDetails}><Info size={15} /></button>
   </article>;
 }
