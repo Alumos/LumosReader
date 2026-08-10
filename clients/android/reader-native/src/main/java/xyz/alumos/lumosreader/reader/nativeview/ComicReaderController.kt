@@ -9,6 +9,21 @@ import uniffi.lumos_core.ComicPage
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.Locale
+import java.util.zip.ZipFile
+
+private val comicImageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif")
+private val comicDigits = Regex("\\d+")
+
+internal fun localComicEntries(file: File): List<String> = ZipFile(file).use(::comicEntries)
+
+private fun comicEntries(archive: ZipFile): List<String> = archive.entries().asSequence()
+        .filter { !it.isDirectory && it.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in comicImageExtensions }
+        .map { it.name }
+        .sortedBy(::comicNaturalKey)
+        .toList()
+
+private fun comicNaturalKey(value: String) = comicDigits.replace(value.lowercase(Locale.ROOT)) { it.value.padStart(20, '0') }
 
 class ComicReaderController(
     private val book: Book,
@@ -28,8 +43,38 @@ class ComicReaderController(
         }
     }
     private val prefetching = mutableSetOf<Int>()
+    private var localArchive: ZipFile? = null
 
-    fun start() {
+    fun start(localFile: File? = null) {
+        if (localFile != null && localFile.isFile) {
+            LumosSession.task({ result ->
+                if (closed.get()) {
+                    result.getOrNull()?.first?.close()
+                    return@task
+                }
+                result.onSuccess { (archive, entries) ->
+                    localArchive = archive
+                    pages = entries.mapIndexed { index, name -> ComicPage(index.toUInt(), name.substringAfterLast('/'), name) }
+                    requested = restorePagePosition(book.locator, book.progress, pages.size) ?: 0
+                    Log.i("LumosComic", "local manifest pages=${pages.size} initial=$requested")
+                    show(requested)
+                }.onFailure { Log.w("LumosComic", "local manifest failed; using remote", it); startRemote() }
+            }) {
+                val archive = ZipFile(localFile)
+                val entries = comicEntries(archive)
+                if (entries.isEmpty()) {
+                    archive.close()
+                    error("comic archive has no image pages")
+                }
+                archive to entries
+            }
+            return
+        }
+        startRemote()
+    }
+
+    private fun startRemote() {
+        if (closed.get()) return
         LumosSession.comicPages(book.id) { result ->
             if (closed.get()) return@comicPages
             result.onSuccess {
@@ -51,6 +96,8 @@ class ComicReaderController(
         prefetched.values.forEach { it.takeIf { bitmap -> !bitmap.isRecycled }?.recycle() }
         prefetched.clear()
         prefetching.clear()
+        localArchive?.close()
+        localArchive = null
     }
 
     private fun show(target: Int) {
@@ -67,18 +114,13 @@ class ComicReaderController(
             return
         }
         Log.i("LumosComic", "load target=$target generation=$run")
-        val temporary = File.createTempFile("lumos-page-", ".img", view.context.cacheDir)
-        LumosSession.download(pages[target].url, temporary.absolutePath) { result ->
-            if (generation.get() != run) { temporary.delete(); return@download }
-            result.onSuccess { LumosSession.task({ decoded ->
-                temporary.delete()
-                if (generation.get() != run) {
-                    decoded.getOrNull()?.takeIf { !it.isRecycled }?.recycle()
-                    return@task
-                }
-                decoded.onSuccess { bitmap -> commit(target, bitmap, direction); preloadAround(target) }
-                    .onFailure { Log.e("LumosComic", "decode failed target=$target", it) }
-            }) { decode(temporary) } }.onFailure { temporary.delete(); Log.e("LumosComic", "download failed target=$target", it) }
+        loadBitmap(target) { result ->
+            if (generation.get() != run) {
+                result.getOrNull()?.takeIf { !it.isRecycled }?.recycle()
+                return@loadBitmap
+            }
+            result.onSuccess { bitmap -> commit(target, bitmap, direction); preloadAround(target) }
+                .onFailure { Log.e("LumosComic", "page load failed target=$target", it) }
         }
     }
 
@@ -99,43 +141,64 @@ class ComicReaderController(
 
     private fun preload(target: Int) {
         if (target !in pages.indices || target in prefetched || !prefetching.add(target)) return
-        val temporary = File.createTempFile("lumos-page-", ".img", view.context.cacheDir)
-        LumosSession.download(pages[target].url, temporary.absolutePath) { result ->
-            if (closed.get()) { temporary.delete(); prefetching.remove(target); return@download }
-            result.onSuccess { LumosSession.task({ decoded ->
-                temporary.delete()
-                prefetching.remove(target)
-                if (closed.get()) {
-                    decoded.getOrNull()?.takeIf { !it.isRecycled }?.recycle()
-                    return@task
-                }
-                decoded.onSuccess { bitmap ->
-                    prefetched.put(target, bitmap)?.takeIf { !it.isRecycled }?.recycle()
-                    Log.d("LumosComic", "prefetched target=$target")
-                }.onFailure { Log.w("LumosComic", "prefetch decode failed target=$target", it) }
-            }) { decode(temporary) } }.onFailure { temporary.delete(); prefetching.remove(target); Log.w("LumosComic", "prefetch failed target=$target") }
+        loadBitmap(target) { result ->
+            prefetching.remove(target)
+            if (closed.get()) {
+                result.getOrNull()?.takeIf { !it.isRecycled }?.recycle()
+                return@loadBitmap
+            }
+            result.onSuccess { bitmap ->
+                prefetched.put(target, bitmap)?.takeIf { !it.isRecycled }?.recycle()
+                Log.d("LumosComic", "prefetched target=$target")
+            }.onFailure { Log.w("LumosComic", "prefetch failed target=$target", it) }
         }
     }
 
-    private fun decode(file: File): Bitmap {
+    private fun loadBitmap(target: Int, callback: (Result<Bitmap>) -> Unit) {
+        val archive = localArchive
+        if (archive != null) {
+            LumosSession.task(callback) {
+                val entry = requireNotNull(archive.getEntry(pages[target].url))
+                archive.getInputStream(entry).use { decode(it.readBytes()) }
+            }
+            return
+        }
+        val temporary = File.createTempFile("lumos-page-", ".img", view.context.cacheDir)
+        LumosSession.download(pages[target].url, temporary.absolutePath) { result ->
+            result.onSuccess {
+                LumosSession.task({ decoded ->
+                    temporary.delete()
+                    callback(decoded)
+                }) { decode(temporary) }
+            }.onFailure {
+                temporary.delete()
+                callback(Result.failure(it))
+            }
+        }
+    }
+
+    private fun decode(file: File): Bitmap = decode(file.readBytes())
+
+    private fun decode(bytes: ByteArray): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        require(longest > 0) { "invalid comic page" }
         var sample = 1
         val target = maxOf(view.width, view.height).coerceAtLeast(1600) * 2
         while (longest / sample > target) sample *= 2
         val options = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = if (isLikelyMonochrome(file, bounds)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (isLikelyMonochrome(bytes, bounds)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(file.absolutePath, options)
-            ?: error("无法解码漫画页")
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            ?: error("invalid comic page")
     }
 
-    private fun isLikelyMonochrome(file: File, bounds: BitmapFactory.Options): Boolean {
+    private fun isLikelyMonochrome(bytes: ByteArray, bounds: BitmapFactory.Options): Boolean {
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 48) sample *= 2
-        val probe = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+        val probe = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }) ?: return false

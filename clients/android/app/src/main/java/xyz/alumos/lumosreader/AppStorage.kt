@@ -14,6 +14,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import android.os.SystemClock
 import android.util.Log
+import uniffi.lumos_core.Book
 
 data class LocalFont(val name: String, val size: Long, val uri: Uri)
 
@@ -153,6 +154,28 @@ fun fontKey(name: String): String = Normalizer.normalize(
     Normalizer.Form.NFC,
 ).lowercase(Locale.ROOT)
 
+fun publicCacheName(bookId: String, format: String): String {
+    val safeId = bookId.filter(Char::isLetterOrDigit).ifBlank { "book" }
+    val safeFormat = format.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).ifBlank { "bin" }
+    return "$safeId.$safeFormat"
+}
+
+private const val BOOK_CACHE_RELATIVE_PATH = "Download/LumosReader/BooksCache/"
+private val BOOK_CACHE_LEGACY_DIRECTORY by lazy {
+    File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "LumosReader/BooksCache",
+    )
+}
+
+private fun bookMime(format: String) = when (format.lowercase(Locale.ROOT)) {
+    "epub" -> "application/epub+zip"
+    "pdf" -> "application/pdf"
+    "cbz" -> "application/zip"
+    "txt" -> "text/plain"
+    else -> "application/octet-stream"
+}
+
 class ReaderCache(private val context: Context) {
     private val prefs = context.getSharedPreferences("lumos_reader", Context.MODE_PRIVATE)
     private val rangeLocks = ConcurrentHashMap<String, Any>()
@@ -164,6 +187,116 @@ class ReaderCache(private val context: Context) {
     fun sizeBytes(): Long = context.cacheDir.walkTopDown().filter(File::isFile).sumOf(File::length)
     private fun managedSizeBytes(): Long = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
     fun file(bookId: String, extension: String): File = File(directory, "${bookId.filter(Char::isLetterOrDigit)}.$extension")
+
+    fun isPublicCached(book: Book): Boolean = publicMediaUri(book, true) != null || publicLegacyFile(book).let {
+        it.isFile && (book.size.toLong() <= 0L || it.length() == book.size.toLong())
+    }
+
+    fun publishDownloadedBook(book: Book, source: File): Boolean {
+        require(source.isFile)
+        val expected = book.size.toLong()
+        require(expected <= 0L || source.length() == expected) { "downloaded book size mismatch" }
+        return if (Build.VERSION.SDK_INT >= 29) publishMediaStore(book, source) else publishLegacy(book, source)
+    }
+
+    fun deletePublicCache(book: Book): Boolean {
+        var deleted = file(book.id, book.format).delete()
+        File(file(book.id, book.format).parentFile, "${file(book.id, book.format).name}.part").takeIf(File::exists)?.let { deleted = it.delete() || deleted }
+        if (Build.VERSION.SDK_INT >= 29) {
+            publicMediaUri(book, false)?.let { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
+        }
+        publicLegacyFile(book).takeIf(File::exists)?.let { deleted = it.delete() || deleted }
+        return deleted
+    }
+
+    fun restorePublicCache(book: Book): Boolean {
+        val target = file(book.id, book.format)
+        val expected = book.size.toLong()
+        if (target.isFile && (expected <= 0L || target.length() == expected)) return true
+        if (Build.VERSION.SDK_INT >= 29) {
+            publicMediaUri(book, true)?.let { uri ->
+                runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()?.let { input ->
+                    return atomicCopy(input, target, expected)
+                }
+            }
+        }
+        publicLegacyFile(book).takeIf { it.isFile && (expected <= 0L || it.length() == expected) }?.inputStream()?.let {
+            return atomicCopy(it, target, expected)
+        }
+        return false
+    }
+
+    private fun publishMediaStore(book: Book, source: File): Boolean {
+        val resolver = context.contentResolver
+        publicMediaUri(book, false)?.let { resolver.delete(it, null, null) }
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, publicCacheName(book.id, book.format))
+            put(MediaStore.Downloads.RELATIVE_PATH, BOOK_CACHE_RELATIVE_PATH)
+            put(MediaStore.Downloads.MIME_TYPE, bookMime(book.format))
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+        try {
+            resolver.openOutputStream(uri, "w")?.use { output -> source.inputStream().use { it.copyTo(output) } }
+                ?: error("cannot open public cache")
+            values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
+            check(resolver.update(uri, values, null, null) == 1) { "cannot publish public cache" }
+            return true
+        } catch (error: Throwable) {
+            resolver.delete(uri, null, null)
+            throw error
+        }
+    }
+
+    private fun publishLegacy(book: Book, source: File): Boolean {
+        BOOK_CACHE_LEGACY_DIRECTORY.mkdirs()
+        val target = publicLegacyFile(book)
+        val part = File(target.parentFile, "${target.name}.part")
+        part.delete()
+        source.copyTo(part, overwrite = true)
+        check(part.length() == source.length()) { "cannot publish public cache" }
+        target.delete()
+        check(part.renameTo(target)) { "cannot publish public cache" }
+        return true
+    }
+
+    private fun atomicCopy(input: java.io.InputStream, target: File, expected: Long): Boolean {
+        val part = File(target.parentFile, "${target.name}.part")
+        return try {
+            part.delete()
+            input.use { stream -> part.outputStream().use { stream.copyTo(it) } }
+            check(expected <= 0L || part.length() == expected) { "public cache size mismatch" }
+            target.delete()
+            check(part.renameTo(target)) { "cannot restore public cache" }
+            touch(target)
+            true
+        } catch (_: Throwable) {
+            part.delete()
+            false
+        }
+    }
+
+    private fun publicLegacyFile(book: Book) = File(BOOK_CACHE_LEGACY_DIRECTORY, publicCacheName(book.id, book.format))
+
+    private fun publicMediaUri(book: Book, requireComplete: Boolean): Uri? = runCatching {
+        val resolver = context.contentResolver
+        resolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.SIZE, MediaStore.Downloads.IS_PENDING),
+            "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?",
+            arrayOf(BOOK_CACHE_RELATIVE_PATH, publicCacheName(book.id, book.format)),
+            null,
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                if (!cursor.isNull(2) && cursor.getInt(2) != 0) continue
+                val size = cursor.getLong(1)
+                if (!requireComplete || book.size.toLong() <= 0L || size == book.size.toLong()) {
+                    return@use ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(0))
+                }
+            }
+            null
+        }
+    }.getOrNull()
     fun epubIndex(bookId: String, bookSize: Long): ByteArray? {
         val target = epubIndexFile(bookId, bookSize)
         return target.takeIf(File::isFile)?.let { runCatching { it.readBytes().also { touch(target) } }.getOrNull() }

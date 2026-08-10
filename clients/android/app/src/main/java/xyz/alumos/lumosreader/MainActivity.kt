@@ -1,9 +1,12 @@
 package xyz.alumos.lumosreader
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -87,6 +91,11 @@ class MainActivity : ComponentActivity() {
     private var scanning by mutableStateOf(false)
     private var books by mutableStateOf<List<Book>>(emptyList())
     private var detailsBook by mutableStateOf<Book?>(null)
+    private var actionItem by mutableStateOf<LibraryItem?>(null)
+    private var cacheVolumes by mutableStateOf<List<Book>?>(null)
+    private var cacheSelection by mutableStateOf<Set<String>>(emptySet())
+    private var cachedBookIds by mutableStateOf<Set<String>>(emptySet())
+    private var cacheBusyIds by mutableStateOf<Set<String>>(emptySet())
     private var metadataBusyIds by mutableStateOf<Set<String>>(emptySet())
     private var server by mutableStateOf<ServerInfo?>(null)
     private var stats by mutableStateOf<ReadingStats?>(null)
@@ -95,6 +104,11 @@ class MainActivity : ComponentActivity() {
     private var shelves by mutableStateOf<ShelvesState?>(null)
     private var einkEnabled by mutableStateOf(false)
     private var autoScanStarted = false
+    private var pendingCacheAction: (() -> Unit)? = null
+    private val cachePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = pendingCacheAction.also { pendingCacheAction = null }
+        if (granted) action?.invoke() else banner = "未授予存储权限，无法缓存到 Download/LumosReader"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -226,13 +240,26 @@ class MainActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(10.dp))
                     AdaptiveDropdown("标签", tagFilter, tagOptions) { tagFilter = it }
+                    Spacer(Modifier.height(10.dp)); FilterChip(favoriteOnly, { favoriteOnly = !favoriteOnly }, { Text("只看收藏") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled))
+                    Spacer(Modifier.height(10.dp)); OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().heightIn(min = 52.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
+                } else if (!wide) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AdaptiveDropdown("书架", shelf, shelfNames, Modifier.weight(1f), compact = true) { shelf = it; category = "全部分类" }
+                        AdaptiveDropdown("分类", category, categoryNames, Modifier.weight(1f), compact = true) { category = it }
+                        AdaptiveDropdown("标签", tagFilter, tagOptions, Modifier.weight(1f), compact = true) { tagFilter = it }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(query, { query = it }, Modifier.weight(1f).height(48.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
+                        FilterChip(favoriteOnly, { favoriteOnly = !favoriteOnly }, { Text("收藏") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled))
+                    }
                 } else {
                     AdaptiveDropdown("书架", shelf, shelfNames) { shelf = it; category = "全部分类" }
                     Spacer(Modifier.height(10.dp)); AdaptiveDropdown("分类", category, categoryNames) { category = it }
                     Spacer(Modifier.height(10.dp)); AdaptiveDropdown("标签", tagFilter, tagOptions) { tagFilter = it }
+                    Spacer(Modifier.height(10.dp)); FilterChip(favoriteOnly, { favoriteOnly = !favoriteOnly }, { Text("只看收藏") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled))
+                    Spacer(Modifier.height(10.dp)); OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().heightIn(min = 52.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
                 }
-                Spacer(Modifier.height(10.dp)); FilterChip(favoriteOnly, { favoriteOnly = !favoriteOnly }, { Text("只看收藏") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled))
-                Spacer(Modifier.height(10.dp)); OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().heightIn(min = 52.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
                 Spacer(Modifier.height(10.dp)); Text("${presentWorks(filtered, books).size} 部作品", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (wide) Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -246,6 +273,101 @@ class MainActivity : ComponentActivity() {
         }
         val currentDetailsBook = detailsBook?.let { canonicalBook(books, it) }
         if (currentDetailsBook != null) MetadataDialog(currentDetailsBook)
+        actionItem?.let { BookActionDialog(it) }
+        cacheVolumes?.let { VolumeCacheDialog(it) }
+    }
+
+    @Composable
+    private fun BookActionDialog(item: LibraryItem) {
+        val book = when (item) {
+            is LibraryItem.BookEntry -> item.book
+            is LibraryItem.SeriesEntry -> item.books.first()
+        }
+        val series = item as? LibraryItem.SeriesEntry
+        val busy = when (item) {
+            is LibraryItem.BookEntry -> book.id in cacheBusyIds
+            is LibraryItem.SeriesEntry -> item.books.any { it.id in cacheBusyIds }
+        }
+        AlertDialog(
+            onDismissRequest = { if (!busy) actionItem = null },
+            title = { Text(if (series == null) "书籍操作" else "漫画操作") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(book.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (series != null) Text("${series.books.size} 卷 · 长按后可选择缓存卷册", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton({ detailsBook = book; actionItem = null }) { Text("查看元数据") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton({
+                        actionItem = null
+                        if (series == null) {
+                            if (book.id in cachedBookIds) deleteCachedBook(book)
+                            else withCachePermission { cacheBooksSequentially(listOf(book)) }
+                        }
+                        else openVolumeCache(series.books)
+                    }, enabled = !busy) {
+                        Text(if (series == null && book.id in cachedBookIds) "删除缓存" else if (series == null) "缓存全本" else "选择卷册缓存")
+                    }
+                    TextButton({ actionItem = null }, enabled = !busy) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    @Composable
+    private fun VolumeCacheDialog(volumes: List<Book>) {
+        val busy = volumes.any { it.id in cacheBusyIds }
+        val ordered = remember(volumes) { volumes.sortedWith { left, right -> naturalCompare(left.fileName, right.fileName) } }
+        AlertDialog(
+            onDismissRequest = { if (!busy) { cacheVolumes = null; cacheSelection = emptySet() } },
+            title = { Text("选择卷册缓存") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(ordered, key = Book::id) { book ->
+                        val cached = book.id in cachedBookIds
+                        val itemBusy = book.id in cacheBusyIds
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = book.id in cacheSelection,
+                                onCheckedChange = { checked -> cacheSelection = if (checked) cacheSelection + book.id else cacheSelection - book.id },
+                                enabled = !cached && !itemBusy,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(book.fileName.substringBeforeLast('.'), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    when {
+                                        itemBusy -> "正在缓存"
+                                        cached -> "已缓存"
+                                        book.progressTime.isBlank() -> "未阅读"
+                                        else -> "已读 ${(book.progress * 100).toInt()}%"
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (cached) TextButton({ deleteCachedBook(book) }, enabled = !itemBusy) { Text("删除") }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton({
+                    val selected = ordered.filter { it.id in cacheSelection }
+                    if (selected.isEmpty()) banner = "请先选择未缓存卷册"
+                    else {
+                        cacheVolumes = null
+                        cacheSelection = emptySet()
+                        withCachePermission { cacheBooksSequentially(selected) }
+                    }
+                }, enabled = !busy) { Text("缓存所选") }
+            },
+            dismissButton = { TextButton({ cacheVolumes = null; cacheSelection = emptySet() }, enabled = !busy) { Text("关闭") } },
+        )
     }
 
     @Composable
@@ -310,6 +432,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun BookCard(item: LibraryItem, modifier: Modifier) {
         val book = when (item) { is LibraryItem.BookEntry -> item.book; is LibraryItem.SeriesEntry -> item.books.first() }
@@ -319,10 +442,13 @@ class MainActivity : ComponentActivity() {
         val partialFavorite = item is LibraryItem.SeriesEntry && !allFavorite && item.books.any(Book::favorite)
         val markedFavorite = allFavorite || item is LibraryItem.BookEntry && book.favorite
         val busy = when (item) { is LibraryItem.BookEntry -> book.id in metadataBusyIds; is LibraryItem.SeriesEntry -> item.books.any { it.id in metadataBusyIds } }
-        Column(modifier.fillMaxWidth().clickable {
-            if (item is LibraryItem.SeriesEntry) { LumosSession.selectedCollection = item.books.sortedBy(Book::fileName); startActivity(Intent(this, SeriesActivity::class.java)) }
-            else openBook(book)
-        }) {
+        Column(modifier.fillMaxWidth().combinedClickable(
+            onClick = {
+                if (item is LibraryItem.SeriesEntry) { LumosSession.selectedCollection = item.books.sortedBy(Book::fileName); startActivity(Intent(this, SeriesActivity::class.java)) }
+                else openBook(book)
+            },
+            onLongClick = { actionItem = item },
+        )) {
             Box(Modifier.fillMaxWidth().aspectRatio(.68f)) {
                 Surface(Modifier.fillMaxSize(), shape = LumosShape, border = lumosBorder(einkEnabled), tonalElevation = if (einkEnabled) 0.dp else 1.dp) {
                     Cover(book, Modifier.fillMaxSize())
@@ -351,7 +477,6 @@ class MainActivity : ComponentActivity() {
             }
             Spacer(Modifier.height(5.dp)); Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, lineHeight = 16.sp)
             Spacer(Modifier.height(1.dp)); Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp, lineHeight = 12.sp)
-            if (item is LibraryItem.BookEntry) TextButton({ detailsBook = book }, Modifier.height(30.dp), contentPadding = PaddingValues(0.dp)) { Text("详情", fontSize = 11.sp) }
         }
     }
 
@@ -559,9 +684,9 @@ class MainActivity : ComponentActivity() {
     @Composable private fun ErrorText() { if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
     @Composable private fun CenteredPane(content: @Composable ColumnScope.() -> Unit) = Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) { Column(Modifier.widthIn(max = 480.dp).fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp), content = content) }
 
-    @Composable private fun AdaptiveDropdown(label: String, value: String, options: List<String>, changed: (String) -> Unit) {
+    @Composable private fun AdaptiveDropdown(label: String, value: String, options: List<String>, modifier: Modifier = Modifier, compact: Boolean = false, changed: (String) -> Unit) {
         var expanded by remember { mutableStateOf(false) }
-        Box { OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().height(48.dp), shape = LumosShape, contentPadding = PaddingValues(horizontal = 14.dp), border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text("$label · $value", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis) }; DropdownMenu(expanded, { expanded = false }, containerColor = if (einkEnabled) Color.White else MenuDefaults.containerColor) { options.forEach { DropdownMenuItem({ Text(it, color = if (einkEnabled) Color.Black else Color.Unspecified) }, { changed(it); expanded = false }) } } }
+        Box(modifier) { OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().height(if (compact) 40.dp else 48.dp), shape = LumosShape, contentPadding = PaddingValues(horizontal = if (compact) 6.dp else 14.dp), border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text("$label · $value", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = if (compact) 11.sp else 14.sp) }; DropdownMenu(expanded, { expanded = false }, containerColor = if (einkEnabled) Color.White else MenuDefaults.containerColor) { options.forEach { DropdownMenuItem({ Text(it, color = if (einkEnabled) Color.Black else Color.Unspecified) }, { changed(it); expanded = false }) } } }
     }
 
     @Composable private fun Cover(book: Book, modifier: Modifier) {
@@ -654,7 +779,93 @@ class MainActivity : ComponentActivity() {
     }
     private fun loadShelves() { loading = true; LumosSession.shelves { result -> loading = false; result.onSuccess { shelves = it; page = AppPage.SHELVES }.onFailure { banner = LumosSession.friendlyError(it) } } }
     private fun saveShelves(values: List<Bookshelf>) { loading = true; LumosSession.saveShelves(values.filter { it.name.isNotBlank() && it.path.isNotBlank() }) { result -> loading = false; result.onSuccess { banner = "书架已保存，正在重新扫描"; loadBooks() }.onFailure { banner = LumosSession.friendlyError(it) } } }
-    private fun updateBookList(values: List<Book>) { books = values; detailsBook = canonicalBook(values, detailsBook) }
+    private fun updateBookList(values: List<Book>) { books = values; detailsBook = canonicalBook(values, detailsBook); refreshCacheState(values) }
+    private fun refreshCacheState(values: List<Book>) {
+        val snapshot = values.toList()
+        LumosSession.task({ result -> result.onSuccess { cachedBookIds = it } }) {
+            snapshot.asSequence().filter { readerCache.isPublicCached(it) }.mapTo(mutableSetOf(), Book::id)
+        }
+    }
+
+    private fun openVolumeCache(volumes: List<Book>) {
+        cacheVolumes = volumes
+        cacheSelection = volumes.asSequence().filterNot { it.id in cachedBookIds }.mapTo(mutableSetOf(), Book::id)
+    }
+
+    private fun withCachePermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+            action()
+        } else {
+            pendingCacheAction = action
+            cachePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    private fun cacheBooksSequentially(values: List<Book>) {
+        val pending = values.filterNot { it.id in cachedBookIds }
+        if (pending.isEmpty()) {
+            banner = "所选内容已经缓存"
+            return
+        }
+        fun cacheNext(index: Int) {
+            if (index >= pending.size) {
+                banner = "已完成 ${pending.size} 项缓存"
+                return
+            }
+            cacheBook(pending[index]) { result -> if (result.isSuccess) cacheNext(index + 1) }
+        }
+        cacheNext(0)
+    }
+
+    private fun cacheBook(book: Book, finished: (Result<Unit>) -> Unit) {
+        if (book.id in cacheBusyIds) return
+        cacheBusyIds += book.id
+        val target = readerCache.file(book.id, book.format)
+        val part = File(target.parentFile, "${target.name}.part")
+        part.delete()
+        LumosSession.download("/api/books/${book.id}/content", part.absolutePath) { downloadResult ->
+            downloadResult.onSuccess {
+                LumosSession.task({ result ->
+                    cacheBusyIds -= book.id
+                    result.onSuccess {
+                        cachedBookIds += book.id
+                        banner = "已缓存：${book.title}"
+                    }.onFailure { banner = "缓存失败：${LumosSession.friendlyError(it)}" }
+                    finished(result)
+                }) {
+                    try {
+                        val expected = book.size.toLong()
+                        require(expected <= 0L || part.length() == expected) { "downloaded book size mismatch" }
+                        readerCache.publishDownloadedBook(book, part)
+                        target.delete()
+                        check(part.renameTo(target)) { "cannot keep private reader cache" }
+                        Unit
+                    } catch (error: Throwable) {
+                        part.delete()
+                        throw error
+                    }
+                }
+            }.onFailure {
+                cacheBusyIds -= book.id
+                part.delete()
+                banner = "缓存失败：${LumosSession.friendlyError(it)}"
+                finished(Result.failure(it))
+            }
+        }
+    }
+
+    private fun deleteCachedBook(book: Book) {
+        if (book.id in cacheBusyIds) return
+        cacheBusyIds += book.id
+        LumosSession.task({ result ->
+            cacheBusyIds -= book.id
+            result.onSuccess { deleted ->
+                cachedBookIds -= book.id
+                banner = if (deleted) "已删除缓存：${book.title}" else "未找到缓存"
+            }.onFailure { banner = "删除缓存失败：${LumosSession.friendlyError(it)}" }
+        }) { readerCache.deletePublicCache(book) }
+    }
+
     private fun replaceBooks(updated: List<Book>) { val byId = updated.associateBy(Book::id); updateBookList(books.map { byId[it.id] ?: it }) }
     private fun saveMetadata(book: Book, favorite: Boolean, tags: List<String>, onDone: () -> Unit = {}) {
         if (book.id in metadataBusyIds) return

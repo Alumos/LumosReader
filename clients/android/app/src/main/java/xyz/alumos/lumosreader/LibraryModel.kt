@@ -68,5 +68,20 @@ internal fun presentWorks(source: List<Book>, allBooks: List<Book>): List<Librar
     }
 }
 
+internal fun naturalCompare(left: String, right: String): Int {
+    val pattern = Regex("\\d+|\\D+")
+    val a = pattern.findAll(left.lowercase()).map { it.value }.toList()
+    val b = pattern.findAll(right.lowercase()).map { it.value }.toList()
+    for (index in 0 until minOf(a.size, b.size)) {
+        val x = a[index]; val y = b[index]
+        val comparison = if (x.firstOrNull()?.isDigit() == true && y.firstOrNull()?.isDigit() == true) {
+            x.trimStart('0').length.compareTo(y.trimStart('0').length).takeIf { it != 0 }
+                ?: x.toBigIntegerOrNull()?.compareTo(y.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO) ?: 0
+        } else x.compareTo(y)
+        if (comparison != 0) return comparison
+    }
+    return a.size.compareTo(b.size)
+}
+
 private fun displayKind(book: Book) = if (book.shelfKind == "comic") "漫画" else "图书"
 private fun seriesKey(book: Book) = if (book.shelfKind == "comic" && book.series.isNotBlank()) "${book.shelf}/${book.category}/${book.series}" else null

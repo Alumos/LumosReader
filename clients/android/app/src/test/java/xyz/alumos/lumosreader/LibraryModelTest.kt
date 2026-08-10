@@ -86,4 +86,9 @@ class LibraryModelTest {
 
         assertEquals(refreshed, canonicalBook(listOf(refreshed), selected))
     }
+
+    @Test
+    fun sortsVolumeNamesNaturally() {
+        assertEquals(listOf("1.cbz", "2.cbz", "10.cbz"), listOf("10.cbz", "1.cbz", "2.cbz").sortedWith(::naturalCompare))
+    }
 }
