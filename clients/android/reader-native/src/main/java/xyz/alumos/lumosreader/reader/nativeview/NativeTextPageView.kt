@@ -244,7 +244,7 @@ class NativeTextPageView(context: Context) : View(context) {
                     }
                 }
             }
-            if (index != value.blocks.lastIndex) result.append("\n\n")
+            if (index != value.blocks.lastIndex) result.append('\n')
             val blockEnd = result.length
             applyBlockStyle(result, blockStart, blockEnd, block.style)
         }
