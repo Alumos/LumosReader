@@ -42,6 +42,33 @@ class LocalBookParserTest {
         file.delete()
     }
 
+    @Test fun keepsMixedImageAndTextChapterOnTextPath() {
+        val file = File.createTempFile("lumos-mixed-", ".epub")
+        ZipOutputStream(file.outputStream()).use { zip ->
+            fun entry(name: String, content: String) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray())
+                zip.closeEntry()
+            }
+            entry("META-INF/container.xml", """
+                <container><rootfiles><rootfile full-path="OPS/package.opf"/></rootfiles></container>
+            """.trimIndent())
+            entry("OPS/package.opf", """
+                <package><manifest><item id="chapter" href="chapter.xhtml"/></manifest>
+                <spine><itemref idref="chapter"/></spine></package>
+            """.trimIndent())
+            entry("OPS/chapter.xhtml", """
+                <html><body><div><img src="images/header.jpg"/></div>
+                <p>所有人都会死，包括我。</p><h1>第一部</h1></body></html>
+            """.trimIndent())
+            entry("OPS/images/header.jpg", "not-a-real-image")
+        }
+        val chapter = LocalBookParser.parse(file, "epub").chapterAt(0)
+        assertTrue(chapter.text.contains("所有人都会死"))
+        assertEquals(null, chapter.imageEntry)
+        file.delete()
+    }
+
     @Test fun usesEpub2NcxChapterTitlesInsteadOfFileNumbers() {
         val file = File.createTempFile("lumos-ncx-", ".epub")
         ZipOutputStream(file.outputStream()).use { zip ->

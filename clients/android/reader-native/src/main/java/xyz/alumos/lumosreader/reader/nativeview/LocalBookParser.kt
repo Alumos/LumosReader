@@ -153,7 +153,9 @@ object LocalBookParser {
         val body = Regex("<body[^>]*>(.*?)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)?.groupValues?.get(1) ?: html
         val text = htmlText(body).replace(Regex("\\n{3,}"), "\\n\\n").trim()
         val imageHref = Regex("<(img|image)[^>]+(?:src|href|xlink:href)\\s*=\\s*[\"']([^\"']+)", RegexOption.IGNORE_CASE).find(body)?.groupValues?.get(2)
-        val imageEntry = imageHref?.let { normalizeEntry(href.substringBeforeLast('/', ""), it).takeIf(entries::containsKey) }
+        val imageEntry = if (text.isBlank()) {
+            imageHref?.let { normalizeEntry(href.substringBeforeLast('/', ""), it).takeIf(entries::containsKey) }
+        } else null
         return NativeChapter(title, text, imageEntry)
     }
 
