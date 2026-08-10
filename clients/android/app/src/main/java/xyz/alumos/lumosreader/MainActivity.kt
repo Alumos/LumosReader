@@ -217,7 +217,7 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(10.dp)); AdaptiveDropdown("分类", category, categoryNames) { category = it }
                 }
                 Spacer(Modifier.height(10.dp)); OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().heightIn(min = 52.dp), placeholder = { Text("搜索") }, singleLine = true, shape = LumosShape, keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }))
-                Spacer(Modifier.height(10.dp)); Text("${presentWorks(filtered).size} 部作品", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp)); Text("${presentWorks(filtered, books).size} 部作品", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (wide) Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 Surface(Modifier.widthIn(min = 190.dp, max = 230.dp).fillMaxHeight(), shape = LumosShape, tonalElevation = if (einkEnabled) 0.dp else 2.dp, border = lumosBorder(einkEnabled)) {
@@ -243,20 +243,14 @@ class MainActivity : ComponentActivity() {
             val rows = floor(((gridHeight + 10.dp) / (completeCardHeight + 10.dp))).toInt().coerceIn(1, 3)
             val capacity = columns * rows
             val activeFilter = source !== books && source.size != books.size
-            val pages = remember(source, capacity, activeFilter) {
-                if (activeFilter) presentWorks(source).chunked(capacity).mapIndexed { index, values -> ComposeLibraryPage("筛选结果", "第 ${index + 1} 页", values) }
-                else buildList {
-                    val recent = source.filter { it.progressTime.isNotBlank() }.sortedByDescending(Book::progressTime).take(capacity)
-                    if (recent.isNotEmpty()) add(ComposeLibraryPage("最近阅读", "继续上次阅读", presentWorks(recent)))
-                    listOf("图书" to source.filter { it.shelfKind != "comic" }, "漫画" to source.filter { it.shelfKind == "comic" }).forEach { (title, values) ->
-                        val works = presentWorks(values); works.chunked(capacity).forEachIndexed { i, chunk -> add(ComposeLibraryPage(title, "第 ${i + 1}/${(works.size + capacity - 1) / capacity} 页", chunk)) }
-                    }
-                }
+            val pages = remember(source, books, capacity, activeFilter) {
+                if (activeFilter) presentWorks(source, books).chunked(capacity).mapIndexed { index, values -> LibraryPage("filter-$index", "筛选结果", "第 ${index + 1} 页", values) }
+                else buildLibraryPages(source, books, includeRecent = true)
             }
             if (pages.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("没有符合条件的书籍", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             else {
                 val state = rememberPagerState(pageCount = { pages.size })
-                HorizontalPager(state, Modifier.fillMaxSize(), pageSpacing = 12.dp, key = { "${pages[it].title}-$it" }) { index ->
+                HorizontalPager(state, Modifier.fillMaxSize(), pageSpacing = 12.dp, key = { pages[it].key }) { index ->
                     val page = pages[index]
                     Column(Modifier.fillMaxSize()) {
                         Text(page.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -595,7 +589,6 @@ class MainActivity : ComponentActivity() {
     private fun isEInk(): Boolean = prefs.getBoolean("force_eink", false)
 }
 
-private data class ComposeLibraryPage(val title: String, val subtitle: String, val items: List<LibraryItem>)
 private data class ReleaseInfo(val version: String, val url: String)
 private data class FontEntry(val name: String, val remote: ServerFont?, val local: LocalFont?)
 private const val PROJECT_URL = "https://github.com/Alumos/LumosReader"
@@ -610,12 +603,6 @@ private fun isVersionNewer(candidate: String, current: String): Boolean {
     }
     return false
 }
-private sealed interface LibraryItem {
-    data class BookEntry(val book: Book) : LibraryItem
-    data class SeriesEntry(val name: String, val books: List<Book>) : LibraryItem
-}
-private fun libraryKey(item: LibraryItem) = when (item) { is LibraryItem.BookEntry -> "b:${item.book.id}"; is LibraryItem.SeriesEntry -> "s:${item.name}:${item.books.firstOrNull()?.id}" }
-private fun presentWorks(source: List<Book>): List<LibraryItem> { val series = linkedMapOf<String, MutableList<Book>>(); val result = mutableListOf<LibraryItem>(); source.forEach { if (it.shelfKind == "comic" && it.series.isNotBlank()) series.getOrPut("${it.shelf}/${it.category}/${it.series}") { mutableListOf() }.add(it) else result += LibraryItem.BookEntry(it) }; result += series.values.map { LibraryItem.SeriesEntry(it.first().series, it) }; return result }
 private fun formatBytes(bytes: Long): String = when { bytes >= 1024L * 1024 * 1024 -> "%.1f GB".format(bytes / (1024.0 * 1024 * 1024)); bytes >= 1024L * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024)); else -> "%.0f KB".format(bytes / 1024.0) }
 private fun mergeFonts(remote: List<ServerFont>, local: List<LocalFont>): List<FontEntry> {
     val server = remote.distinctBy { fontKey(it.name) }
