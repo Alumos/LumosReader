@@ -44,6 +44,7 @@ class ComicReaderController(
     }
     private val prefetching = mutableSetOf<Int>()
     private var localArchive: ZipFile? = null
+    private var localFallbackAttempted = false
 
     fun start(localFile: File? = null) {
         if (localFile != null && localFile.isFile) {
@@ -120,8 +121,22 @@ class ComicReaderController(
                 return@loadBitmap
             }
             result.onSuccess { bitmap -> commit(target, bitmap, direction); preloadAround(target) }
-                .onFailure { Log.e("LumosComic", "page load failed target=$target", it) }
+                .onFailure {
+                    if (!fallbackFromLocal()) Log.e("LumosComic", "page load failed target=$target", it)
+                }
         }
+    }
+
+    private fun fallbackFromLocal(): Boolean {
+        if (localArchive == null || localFallbackAttempted) return false
+        localFallbackAttempted = true
+        localArchive?.close()
+        localArchive = null
+        prefetched.values.forEach { it.takeIf { bitmap -> !bitmap.isRecycled }?.recycle() }
+        prefetched.clear()
+        prefetching.clear()
+        startRemote()
+        return true
     }
 
     private fun commit(target: Int, bitmap: Bitmap, direction: Int) {

@@ -5,6 +5,14 @@ import org.junit.Test
 
 class CacheModelTest {
     @Test fun publicCacheNameUsesSafeBookIdAndFormat() {
-        assertEquals("book123.epub", publicCacheName("book/123", "EPUB"))
+        assertEquals("epub", publicCacheName("book/123", "EPUB").substringAfterLast('.'))
+    }
+
+    @Test fun publicCacheNameDoesNotCollapseDifferentBookIds() {
+        assertEquals(false, publicCacheName("a/b", "epub") == publicCacheName("ab", "epub"))
+    }
+
+    @Test fun publicCacheNameChangesWhenBookVersionChanges() {
+        assertEquals(false, publicCacheName("book", "epub", "v1") == publicCacheName("book", "epub", "v2"))
     }
 }

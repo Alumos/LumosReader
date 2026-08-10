@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
     private var cacheVolumes by mutableStateOf<List<Book>?>(null)
     private var cacheSelection by mutableStateOf<Set<String>>(emptySet())
     private var cachedBookIds by mutableStateOf<Set<String>>(emptySet())
+    private var cacheStateGeneration = 0L
     private var cacheBusyIds by mutableStateOf<Set<String>>(emptySet())
     private var metadataBusyIds by mutableStateOf<Set<String>>(emptySet())
     private var server by mutableStateOf<ServerInfo?>(null)
@@ -618,11 +619,38 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun CacheScreen() = ResponsivePage("缓存管理", onBack = ::showSettings, bottom = { BlackBackButton("返回设置", ::showSettings) }) { _ ->
-        val cache = remember { ReaderCache(this@MainActivity) }; var size by remember { mutableLongStateOf(cache.sizeBytes()) }; var limit by remember { mutableLongStateOf(cache.limitBytes) }
+        val cache = remember { ReaderCache(this@MainActivity) }
+        var size by remember { mutableLongStateOf(0L) }
+        var limit by remember { mutableLongStateOf(cache.limitBytes) }
+        var busy by remember { mutableStateOf(true) }
+        fun refresh() {
+            busy = true
+            LumosSession.task({ result ->
+                busy = false
+                result.onSuccess { size = it }.onFailure { banner = "缓存统计失败：${LumosSession.friendlyError(it)}" }
+            }) { cache.totalSizeBytes() }
+        }
+        LaunchedEffect(cache) { refresh() }
         Card(border = lumosBorder(einkEnabled)) { Column(Modifier.fillMaxWidth().padding(18.dp)) { Text("当前缓存", color = MaterialTheme.colorScheme.onSurfaceVariant); Text(formatBytes(size), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold); Text("上限 ${formatBytes(limit)}") } }
         Spacer(Modifier.height(14.dp)); Text("缓存上限", fontWeight = FontWeight.Bold)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { items(listOf(200L, 500L, 1024L, 2048L)) { mb -> FilterChip(limit == mb * ReaderCache.MB, { cache.limitBytes = mb * ReaderCache.MB; limit = cache.limitBytes; size = cache.sizeBytes() }, { Text(if (mb >= 1024) "${mb / 1024} GB" else "$mb MB") }, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled)) } }
-        Spacer(Modifier.height(14.dp)); Button({ cache.clear(); size = cache.sizeBytes(); banner = "缓存已清理" }, border = lumosBorder(einkEnabled), colors = if (einkEnabled) ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black) else ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("清理全部缓存") }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { items(listOf(200L, 500L, 1024L, 2048L)) { mb -> FilterChip(limit == mb * ReaderCache.MB, {
+            limit = mb * ReaderCache.MB
+            busy = true
+            LumosSession.task({ result ->
+                busy = false
+                result.onSuccess { size = it }.onFailure { banner = "缓存统计失败：${LumosSession.friendlyError(it)}" }
+            }) { cache.limitBytes = limit; cache.totalSizeBytes() }
+        }, { Text(if (mb >= 1024) "${mb / 1024} GB" else "$mb MB") }, enabled = !busy, border = lumosBorder(einkEnabled), colors = lumosFilterChipColors(einkEnabled)) } }
+        Spacer(Modifier.height(14.dp)); Button({
+            busy = true
+            LumosSession.task({ result ->
+                busy = false
+                result.onSuccess { (cleared, currentSize) ->
+                    size = currentSize
+                    banner = if (cleared) "缓存已清理" else "缓存清理不完整"
+                }.onFailure { banner = "缓存清理失败：${LumosSession.friendlyError(it)}" }
+            }) { cache.clearAll() to cache.totalSizeBytes() }
+        }, enabled = !busy, border = lumosBorder(einkEnabled), colors = if (einkEnabled) ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black) else ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("清理全部缓存") }
     }
 
     @Composable
@@ -718,12 +746,12 @@ class MainActivity : ComponentActivity() {
     private fun scheduleRecentIndexWarmup(values: List<Book>) {
         indexWarmup?.let(warmupHandler::removeCallbacks)
         val book = values.asSequence().filter { it.format.equals("epub", true) && it.size.toLong() > 0 && it.progressTime.isNotBlank() }.maxByOrNull(Book::progressTime) ?: return
-        if (readerCache.epubIndex(book.id, book.size.toLong()) != null) return
+        if (readerCache.epubIndex(book.id, book.size.toLong(), book.modified) != null) return
         val task = Runnable {
             LumosSession.task({ result -> result.onFailure { Log.d("LumosOpen", "index warmup skipped book=${book.id}", it) } }) {
-                if (readerCache.epubIndex(book.id, book.size.toLong()) == null) {
-                    LocalBookParser.parseRemoteEpub(book.size.toLong(), null, { bytes -> readerCache.putEpubIndex(book.id, book.size.toLong(), bytes) }) { start, end ->
-                        readerCache.blockedRange(book.id, book.size.toLong(), start, end) { blockStart, blockEnd ->
+                if (readerCache.epubIndex(book.id, book.size.toLong(), book.modified) == null) {
+                    LocalBookParser.parseRemoteEpub(book.size.toLong(), null, { bytes -> readerCache.putEpubIndex(book.id, book.size.toLong(), bytes, book.modified) }) { start, end ->
+                        readerCache.blockedRange(book.id, book.size.toLong(), start, end, book.modified) { blockStart, blockEnd ->
                             LumosSession.rangeBlocking("/api/books/${book.id}/content", blockStart, blockEnd)
                         }
                     }
@@ -782,7 +810,8 @@ class MainActivity : ComponentActivity() {
     private fun updateBookList(values: List<Book>) { books = values; detailsBook = canonicalBook(values, detailsBook); refreshCacheState(values) }
     private fun refreshCacheState(values: List<Book>) {
         val snapshot = values.toList()
-        LumosSession.task({ result -> result.onSuccess { cachedBookIds = it } }) {
+        val generation = ++cacheStateGeneration
+        LumosSession.task({ result -> result.onSuccess { if (generation == cacheStateGeneration) cachedBookIds = it } }) {
             snapshot.asSequence().filter { readerCache.isPublicCached(it) }.mapTo(mutableSetOf(), Book::id)
         }
     }
@@ -820,7 +849,7 @@ class MainActivity : ComponentActivity() {
     private fun cacheBook(book: Book, finished: (Result<Unit>) -> Unit) {
         if (book.id in cacheBusyIds) return
         cacheBusyIds += book.id
-        val target = readerCache.file(book.id, book.format)
+        val target = readerCache.file(book.id, book.format, book.modified)
         val part = File(target.parentFile, "${target.name}.part")
         part.delete()
         LumosSession.download("/api/books/${book.id}/content", part.absolutePath) { downloadResult ->
@@ -828,6 +857,7 @@ class MainActivity : ComponentActivity() {
                 LumosSession.task({ result ->
                     cacheBusyIds -= book.id
                     result.onSuccess {
+                        cacheStateGeneration++
                         cachedBookIds += book.id
                         banner = "已缓存：${book.title}"
                     }.onFailure { banner = "缓存失败：${LumosSession.friendlyError(it)}" }
@@ -860,6 +890,7 @@ class MainActivity : ComponentActivity() {
         LumosSession.task({ result ->
             cacheBusyIds -= book.id
             result.onSuccess { deleted ->
+                cacheStateGeneration++
                 cachedBookIds -= book.id
                 banner = if (deleted) "已删除缓存：${book.title}" else "未找到缓存"
             }.onFailure { banner = "删除缓存失败：${LumosSession.friendlyError(it)}" }

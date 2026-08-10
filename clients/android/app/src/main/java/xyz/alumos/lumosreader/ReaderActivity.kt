@@ -416,7 +416,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         view.onPrevious = controller::previous
         view.onNext = controller::next
         view.onCenter = ::toggleChrome
-        val localFile = cache.file(book.id, book.format)
+        val localFile = cache.file(book.id, book.format, book.modified)
         LumosSession.task({ result ->
             if (readerDestroyed || isFinishing) return@task
             result.onSuccess {
@@ -429,12 +429,19 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     private fun openPdf() {
         val view = BitmapPageView(this).also { pageView = it; it.setPageAnimation(activeAnimation()) }
         stage.addView(view, FrameLayout.LayoutParams(-1, -1)); view.onCenter = ::toggleChrome
-        val file = cache.file(book.id, "pdf")
+        val file = cache.file(book.id, "pdf", book.modified)
         LumosSession.task({ result ->
             if (readerDestroyed || isFinishing) return@task
             result.onSuccess {
                 if (file.isFile && (book.size.toLong() <= 0L || file.length() == book.size.toLong())) {
-                    attachPdf(PdfController(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), null, null, view, eink, ::savePdfPosition))
+                    runCatching {
+                        attachPdf(PdfController(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), null, null, view, eink, ::savePdfPosition))
+                    }.onFailure {
+                        openTrace("local PDF failed; invalidate cache and retry remote")
+                        LumosSession.task({ cleanup ->
+                            cleanup.onSuccess { openRemotePdf() }.onFailure { showFailure(LumosSession.friendlyError(it)) }
+                        }) { cache.deletePublicCache(book) }
+                    }
                 } else openRemotePdf()
             }.onFailure { openRemotePdf() }
         }) { cache.restorePublicCache(book) }
@@ -448,7 +455,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun downloadPdfFallback() {
-        val file = cache.file(book.id, "pdf")
+        val file = cache.file(book.id, "pdf", book.modified)
         if (file.isFile && file.length() == book.size.toLong()) return attachPdf(PdfController(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), null, null, requireNotNull(pageView), eink, ::savePdfPosition))
         val part = File(file.parentFile, "${file.name}.part")
         part.delete()
@@ -476,7 +483,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         view.onPageChanged = { page, total -> onTextLocation(page, total) }
         view.onStartReached = { if (chapter > 0) showChapter(chapter - 1, 1.0) }
         view.onEndReached = { if (chapter + 1 < (document?.chapters?.size ?: 0)) showChapter(chapter + 1, 0.0) }
-        val file = cache.file(book.id, book.format)
+        val file = cache.file(book.id, book.format, book.modified)
         documentFile = file
         fun acceptDocument(source: String, loaded: NativeDocument) {
             if (readerDestroyed || isFinishing) return
@@ -484,12 +491,27 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             openTrace("$source metadata ready chapters=${loaded.chapters.size}")
             seekTo(book.progress)
         }
-        fun parseLocal() = LumosSession.task({ result -> result.onSuccess { loaded -> acceptDocument("local", loaded) }.onFailure { showFailure(it.message ?: "无法解析书籍") } }) {
-            LocalBookParser.parse(file, book.format, cache.epubIndex(book.id, book.size.toLong())) { bytes ->
-                cache.putEpubIndex(book.id, book.size.toLong(), bytes)
+        var localRecoveryAttempted = false
+        lateinit var downloadLocal: () -> Unit
+        fun discardLocalCache(retry: () -> Unit) {
+            LumosSession.task({ result ->
+                if (readerDestroyed || isFinishing) return@task
+                result.onSuccess { retry() }.onFailure { showFailure(LumosSession.friendlyError(it)) }
+            }) { cache.deletePublicCache(book) }
+        }
+        fun parseLocal() = LumosSession.task({ result -> result.onSuccess { loaded -> acceptDocument("local", loaded) }.onFailure {
+            if (localRecoveryAttempted) showFailure(it.message ?: "无法解析书籍")
+            else {
+                localRecoveryAttempted = true
+                openTrace("local parse failed; invalidate cache and retry remote")
+                discardLocalCache(downloadLocal)
+            }
+        } }) {
+            LocalBookParser.parse(file, book.format, cache.epubIndex(book.id, book.size.toLong(), book.modified)) { bytes ->
+                cache.putEpubIndex(book.id, book.size.toLong(), bytes, book.modified)
             }
         }
-        fun downloadLocal() {
+        downloadLocal = {
             val part = File(file.parentFile, "${file.name}.part")
             part.delete()
             LumosSession.download("/api/books/${book.id}/content", part.absolutePath) { result -> result.onSuccess {
@@ -505,10 +527,10 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                 LumosSession.task({ result -> result.onSuccess { loaded -> acceptDocument("range", loaded) }.onFailure { error -> openTrace("range parse failed=${error.javaClass.simpleName}"); downloadLocal() } }) {
                     LocalBookParser.parseRemoteEpub(
                         book.size.toLong(),
-                        cache.epubIndex(book.id, book.size.toLong()),
-                        { bytes -> cache.putEpubIndex(book.id, book.size.toLong(), bytes) },
+                        cache.epubIndex(book.id, book.size.toLong(), book.modified),
+                        { bytes -> cache.putEpubIndex(book.id, book.size.toLong(), bytes, book.modified) },
                     ) { start, end ->
-                        cache.blockedRange(book.id, book.size.toLong(), start, end) { blockStart, blockEnd ->
+                        cache.blockedRange(book.id, book.size.toLong(), start, end, book.modified) { blockStart, blockEnd ->
                             LumosSession.rangeBlocking("/api/books/${book.id}/content", blockStart, blockEnd)
                         }
                     }
@@ -698,7 +720,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         fixedPageGeneration.incrementAndGet()
         fixedPageCache.values.forEach { it.takeIf { bitmap -> !bitmap.isRecycled }?.recycle() }
         fixedPageCache.clear(); fixedPageLoading.clear()
-        comic?.close(); pdf?.close(); saveCurrentProgress(); cache.trim()
+        comic?.close(); pdf?.close(); saveCurrentProgress(); LumosSession.task<Unit>({}) { cache.trim() }
         LumosSession.addReadingTime(book.id, ((System.currentTimeMillis() - startedAt) / 1000).toInt().coerceIn(1, 300))
         super.onDestroy()
     }
