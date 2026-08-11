@@ -18,6 +18,10 @@ class ReaderSettingsTest {
             letterSpacing = .3f,
             wordSpacing = 3f,
             paragraphSpacing = 50f,
+            topMargin = 71,
+            bottomMargin = 72,
+            leftMargin = 73,
+            rightMargin = 74,
             indent = 8,
             alignment = "right",
             animation = "fade",
@@ -60,6 +64,10 @@ class ReaderSettingsTest {
         assertEquals(fontSize, value.fontSize)
         assertEquals(lineSpacing, value.lineSpacing, .001f)
         assertEquals(margin, value.margin)
+        assertEquals(24, value.topMargin)
+        assertEquals(28, value.bottomMargin)
+        assertEquals(margin, value.leftMargin)
+        assertEquals(margin, value.rightMargin)
         assertEquals(letterSpacing, value.letterSpacing, .001f)
         assertEquals(paragraphSpacing, value.paragraphSpacing, .001f)
         assertEquals(background, value.background)
