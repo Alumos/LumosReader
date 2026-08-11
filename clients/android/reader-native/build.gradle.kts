@@ -7,7 +7,10 @@ plugins {
 android {
     namespace = "xyz.alumos.lumosreader.reader.nativeview"
     compileSdk = 36
-    defaultConfig { minSdk = 23 }
+    defaultConfig {
+        minSdk = 23
+        testInstrumentationRunner = "xyz.alumos.lumosreader.reader.nativeview.NativeTextPageViewInstrumentation"
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

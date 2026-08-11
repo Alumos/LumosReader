@@ -172,7 +172,16 @@ class NativeTextPageView(context: Context) : View(context) {
         rebuild(if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1))
 
     private fun rebuild(fraction: Double = if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1)) {
-        if (width <= 0 || height <= 0 || (content.isEmpty() && chapterTitle.isEmpty() && richText == null)) return
+        if (content.isEmpty() && chapterTitle.isEmpty() && richText?.blocks?.isNotEmpty() != true) {
+            layouts = emptyList()
+            contentHeight = 0
+            starts = intArrayOf(0)
+            page = 0
+            invalidate()
+            onPageChanged?.invoke(page, pageCount)
+            return
+        }
+        if (width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density
         val left = (style.leftPaddingDp * density).roundToInt().coerceAtLeast(0)
         val right = (style.rightPaddingDp * density).roundToInt().coerceAtLeast(0)
