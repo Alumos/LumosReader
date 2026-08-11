@@ -114,7 +114,20 @@ private fun parseDeclarations(value: String): Map<String, String> = LinkedHashMa
         val name = declaration.substring(0, separator).trim().lowercase()
         val raw = declaration.substring(separator + 1).trim()
             .replace(Regex("\\s*!important\\s*$", RegexOption.IGNORE_CASE), "")
-        if (name.isNotEmpty() && raw.isNotEmpty()) put(name, raw)
+        if (name.isNotEmpty() && raw.isNotEmpty()) {
+            put(name, raw)
+            if (name == "margin") {
+                val values = raw.split(Regex("\\s+")).filter(String::isNotEmpty)
+                val top = values.getOrNull(0)
+                val bottom = when (values.size) {
+                    1, 2 -> values.getOrNull(0)
+                    3, 4 -> values.getOrNull(2)
+                    else -> null
+                }
+                top?.let { put("margin-top", it) }
+                bottom?.let { put("margin-bottom", it) }
+            }
+        }
     }
 }
 

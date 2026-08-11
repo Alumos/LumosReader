@@ -71,7 +71,7 @@ class LocalBookParserTest {
                 p { font-size: 2em !important; text-indent: 2em; line-height: 130%; }
                 p.no-indent { text-indent: 0; }
                 p.normal-height { line-height: normal; }
-                h1.part-title { text-align: center; font-size: 1.3em; line-height: 200%; margin: 1em 0 1.5em; }
+                h1.part-title { text-align: center; font-size: 1.3em; line-height: 200%; margin-top: 0; margin: 1em 0 1.5em; }
                 span.szbig { font-size: 1.5em; }
             """.trimIndent())
             entry("OPS/Styles/other.css", "p { font-size: .5em; }")
