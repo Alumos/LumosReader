@@ -14,4 +14,16 @@ class NativeRichTextTest {
         assertEquals(0f, effectiveIndent(2, null, "center", false), .001f)
         assertEquals(0f, effectiveIndent(2, null, "justify", true), .001f)
     }
+
+    @Test fun appliesParagraphSpacingOnlyToTheLineContainingTheSeparator() {
+        assertEquals(0, paragraphSpacingForLine(12, 20, 0, 10))
+        assertEquals(12, paragraphSpacingForLine(12, 20, 10, 21))
+    }
+
+    @Test fun indentsPlainTextOnlyForLeftAndJustifiedAlignment() {
+        assertEquals(2, effectivePlainIndent(2, "left"))
+        assertEquals(2, effectivePlainIndent(2, "justify"))
+        assertEquals(0, effectivePlainIndent(2, "center"))
+        assertEquals(0, effectivePlainIndent(2, "right"))
+    }
 }

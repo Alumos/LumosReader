@@ -178,9 +178,10 @@ class NativeTextPageView(context: Context) : View(context) {
         paint.typeface = style.textTypeface
         paint.color = style.textColor
         paint.letterSpacing = style.letterSpacing
+        val plainIndent = effectivePlainIndent(style.indentCharacters, style.alignment)
         val body = content.lineSequence().joinToString("\n") { line ->
             val spaced = wordSpaced(line)
-            if (style.indentCharacters > 0 && spaced.isNotBlank()) "　".repeat(style.indentCharacters.coerceIn(0, 8)) + spaced else spaced
+            if (plainIndent > 0 && spaced.isNotBlank()) "　".repeat(plainIndent) + spaced else spaced
         }
         val renderedText = if (chapterTitle.isBlank()) body else "$chapterTitle\n\n$body"
         val contentWidth = (width - contentLeft - contentRight).coerceAtLeast(1)
@@ -371,8 +372,10 @@ class NativeTextPageView(context: Context) : View(context) {
 
     private class ParagraphSpacingSpan(private val extraPx: Int) : LineHeightSpan {
         override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: android.graphics.Paint.FontMetricsInt) {
-            fm.descent += extraPx
-            fm.bottom += extraPx
+            val separator = (text as? Spanned)?.getSpanStart(this) ?: return
+            val extra = paragraphSpacingForLine(extraPx, separator, start, end)
+            fm.descent += extra
+            fm.bottom += extra
         }
     }
 

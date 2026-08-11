@@ -9,6 +9,12 @@ internal fun effectiveParagraphSpacing(userPx: Int, previousBottomPx: Int, nextT
 internal fun effectiveIndent(userCharacters: Int, authorEm: Float?, alignment: String, imageOnly: Boolean): Float =
     authorEm ?: if (!imageOnly && (alignment == "left" || alignment == "justify")) userCharacters.coerceIn(0, 8).toFloat() else 0f
 
+internal fun paragraphSpacingForLine(extraPx: Int, separator: Int, start: Int, end: Int): Int =
+    if (separator in start until end) extraPx else 0
+
+internal fun effectivePlainIndent(userCharacters: Int, alignment: String): Int =
+    effectiveIndent(userCharacters, null, alignment, false).toInt()
+
 data class NativeTextStyle(
     val fontScale: Float = 1f,
     val bold: Boolean = false,
