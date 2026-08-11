@@ -26,4 +26,36 @@ class NativeRichTextTest {
         assertEquals(0, effectivePlainIndent(2, "center"))
         assertEquals(0, effectivePlainIndent(2, "right"))
     }
+
+    @Test fun appliesAbsoluteLineHeightWithoutCumulativeGrowth() {
+        val target = absoluteLineHeightPx(76, 1f, 1.7f)
+        assertEquals(129, target)
+        val first = absoluteLineMetrics(-60, 16, target)
+        assertEquals(-102 to 27, first)
+        assertEquals(first, absoluteLineMetrics(first.first, first.second, target))
+    }
+
+    @Test fun plainRichAndTitleTargetsShareTheBaseMetricsAndKeepSpecialSizes() {
+        val block = NativeBlock(
+            listOf(
+                NativeInline.Text("normal"),
+                NativeInline.Image("cover.jpg"),
+                NativeInline.Text("large", NativeTextStyle(fontScale = 1.5f)),
+            ),
+        )
+        assertEquals(1.5f, maxTextFontScale(block), .001f)
+        assertEquals(129, absoluteLineHeightPx(76, 1f, 1.7f))
+        assertEquals(194, absoluteLineHeightPx(76, maxTextFontScale(block), 1.7f))
+        assertEquals(158, absoluteLineHeightPx(76, TITLE_FONT_SCALE, 1.7f))
+
+        val smallText = NativeBlock(
+            listOf(
+                NativeInline.Text("small", NativeTextStyle(fontScale = .75f)),
+                NativeInline.Text("smaller", NativeTextStyle(fontScale = .8f)),
+            ),
+            style = NativeTextStyle(fontScale = 2f),
+        )
+        assertEquals(.8f, maxTextFontScale(smallText), .001f)
+        assertEquals(2f, maxTextFontScale(NativeBlock(listOf(NativeInline.Image("page.jpg")), smallText.style)), .001f)
+    }
 }

@@ -185,8 +185,10 @@ class NativeTextPageView(context: Context) : View(context) {
         }
         val renderedText = if (chapterTitle.isBlank()) body else "$chapterTitle\n\n$body"
         val contentWidth = (width - contentLeft - contentRight).coerceAtLeast(1)
+        val baseLineHeightPx = paint.fontMetricsInt.let { (it.descent - it.ascent).coerceAtLeast(1) }
         val rich = richText
-        val rendered: CharSequence = rich?.let { buildRichText(it, contentWidth) } ?: buildPlainText(renderedText)
+        val rendered: CharSequence = rich?.let { buildRichText(it, contentWidth, baseLineHeightPx) }
+            ?: buildPlainText(renderedText, baseLineHeightPx)
         val builder = StaticLayout.Builder.obtain(rendered, 0, rendered.length, paint, contentWidth)
             .setAlignment(layoutAlignment(style.alignment))
             .setLineSpacing(0f, 1f)
@@ -222,7 +224,7 @@ class NativeTextPageView(context: Context) : View(context) {
         else -> Layout.Alignment.ALIGN_NORMAL
     }
 
-    private fun buildRichText(value: NativeRichText, contentWidth: Int): SpannableStringBuilder {
+    private fun buildRichText(value: NativeRichText, contentWidth: Int, baseLineHeightPx: Int): SpannableStringBuilder {
         val result = SpannableStringBuilder()
         val showTitle = chapterTitle.isNotBlank() && !value.plainText.trimStart().startsWith(chapterTitle)
         if (showTitle) {
@@ -230,7 +232,7 @@ class NativeTextPageView(context: Context) : View(context) {
             result.append(chapterTitle).append("\n\n")
             result.setSpan(TitleSpan(style.titleTypeface), start, start + chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             result.setSpan(
-                RelativeLineHeightSpan(style.lineSpacing),
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, TITLE_FONT_SCALE, style.lineSpacing)),
                 start,
                 result.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
@@ -266,7 +268,11 @@ class NativeTextPageView(context: Context) : View(context) {
                 result.length,
                 alignment,
                 effectiveIndent(style.indentCharacters, block.style.indentEm, alignment, imageOnly),
-                effectiveLineHeight(style.lineSpacing, block.style.lineHeight),
+                absoluteLineHeightPx(
+                    baseLineHeightPx,
+                    maxTextFontScale(block),
+                    effectiveLineHeight(style.lineSpacing, block.style.lineHeight),
+                ),
             )
 
             if (next != null) {
@@ -295,7 +301,7 @@ class NativeTextPageView(context: Context) : View(context) {
         end: Int,
         alignment: String,
         indentEm: Float,
-        lineHeight: Float,
+        lineHeightPx: Int,
     ) {
         if (end <= start) return
         result.setSpan(AlignmentSpan.Standard(layoutAlignment(alignment)), start, end, Spanned.SPAN_PARAGRAPH)
@@ -308,23 +314,32 @@ class NativeTextPageView(context: Context) : View(context) {
             )
         }
         result.setSpan(
-            RelativeLineHeightSpan(lineHeight),
+            AbsoluteLineHeightSpan(lineHeightPx),
             start,
             end,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
         )
     }
 
-    private fun buildPlainText(value: String): SpannableString = SpannableString(value).apply {
+    private fun buildPlainText(value: String, baseLineHeightPx: Int): SpannableString = SpannableString(value).apply {
+        val bodyStart = if (chapterTitle.isBlank()) 0 else (chapterTitle.length + 2).coerceAtMost(value.length)
         if (chapterTitle.isNotBlank()) {
             setSpan(TitleSpan(style.titleTypeface), 0, chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, TITLE_FONT_SCALE, style.lineSpacing)),
+                0,
+                bodyStart,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
         }
-        setSpan(
-            RelativeLineHeightSpan(style.lineSpacing),
-            0,
-            value.length,
-            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
-        )
+        if (bodyStart < value.length) {
+            setSpan(
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, 1f, style.lineSpacing)),
+                bodyStart,
+                value.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
+        }
         val extra = (style.paragraphSpacingDp * resources.displayMetrics.density).roundToInt()
         if (extra <= 0) return@apply
         var lineStart = 0
@@ -349,7 +364,7 @@ class NativeTextPageView(context: Context) : View(context) {
         return ImageSpan(drawable, ImageSpan.ALIGN_BASELINE)
     }
 
-    private class RelativeLineHeightSpan(private val multiplier: Float) : LineHeightSpan {
+    private class AbsoluteLineHeightSpan(private val targetHeightPx: Int) : LineHeightSpan {
         override fun chooseHeight(
             text: CharSequence,
             start: Int,
@@ -360,13 +375,9 @@ class NativeTextPageView(context: Context) : View(context) {
         ) {
             val replacements = (text as? Spanned)?.getSpans(start, end, ReplacementSpan::class.java).orEmpty()
             if (replacements.isNotEmpty()) return
-            val current = fm.descent - fm.ascent
-            val target = (current * multiplier.coerceIn(.7f, 4f)).roundToInt()
-            val extra = target - current
-            fm.descent += extra / 2
-            fm.bottom += extra / 2
-            fm.ascent -= extra - extra / 2
-            fm.top -= extra - extra / 2
+            val (ascent, descent) = absoluteLineMetrics(fm.ascent, fm.descent, targetHeightPx)
+            fm.ascent = ascent
+            fm.descent = descent
         }
     }
 
@@ -410,7 +421,7 @@ class NativeTextPageView(context: Context) : View(context) {
         override fun updateMeasureState(paint: TextPaint) = apply(paint)
         private fun apply(paint: TextPaint) {
             paint.typeface = face ?: Typeface.DEFAULT_BOLD
-            paint.textSize *= 1.22f
+            paint.textSize *= TITLE_FONT_SCALE
         }
     }
 
