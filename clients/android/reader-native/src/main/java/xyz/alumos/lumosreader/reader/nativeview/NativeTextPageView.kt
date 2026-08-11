@@ -265,7 +265,14 @@ class NativeTextPageView(context: Context) : View(context) {
             "right" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_OPPOSITE), start, end, Spanned.SPAN_PARAGRAPH)
             "left" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_NORMAL), start, end, Spanned.SPAN_PARAGRAPH)
         }
-        if (value.indentEm > 0f) result.setSpan(LeadingMarginSpan.Standard((value.indentEm * paint.textSize).roundToInt(), 0), start, end, Spanned.SPAN_PARAGRAPH)
+        value.indentEm?.takeIf { it != 0f }?.let { indent ->
+            result.setSpan(
+                LeadingMarginSpan.Standard((indent * paint.textSize).roundToInt(), 0),
+                start,
+                end,
+                Spanned.SPAN_PARAGRAPH,
+            )
+        }
         value.lineHeight?.let { result.setSpan(RelativeLineHeightSpan(it), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
     }
 

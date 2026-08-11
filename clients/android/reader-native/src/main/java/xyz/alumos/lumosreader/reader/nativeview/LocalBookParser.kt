@@ -507,6 +507,12 @@ object LocalBookParser {
             }
         }
         flush()
+        val (marginTop, marginBottom) = parseBlockMargins(declarations, blockStyle.fontScale)
+        if (blocks.isNotEmpty()) {
+            blocks[0] = blocks[0].copy(marginTopEm = maxOf(blocks[0].marginTopEm, marginTop))
+            val last = blocks.lastIndex
+            blocks[last] = blocks[last].copy(marginBottomEm = maxOf(blocks[last].marginBottomEm, marginBottom))
+        }
         return blocks
     }
 
@@ -614,8 +620,12 @@ object LocalBookParser {
             italic = italic,
             color = declarations["color"]?.let(::parseCssColor) ?: inherited.color,
             alignment = declarations["text-align"]?.lowercase()?.takeIf { it in setOf("left", "right", "center", "justify") } ?: inherited.alignment,
-            indentEm = declarations["text-indent"]?.let(::parseLengthEm) ?: inherited.indentEm,
-            lineHeight = declarations["line-height"]?.let(::parseLineHeight) ?: inherited.lineHeight,
+            indentEm = declarations["text-indent"]?.let { parseIndentBaseEm(it, scale) } ?: inherited.indentEm,
+            lineHeight = when (val value = declarations["line-height"]) {
+                null -> inherited.lineHeight
+                else -> if (value.substringBefore('!').trim().equals("normal", true)) null
+                    else parseLineHeight(value, scale) ?: inherited.lineHeight
+            },
         )
     }
 
@@ -632,26 +642,51 @@ object LocalBookParser {
         }
     }
 
-    private fun parseLengthEm(value: String?): Float {
-        val raw = value?.substringBefore('!')?.trim()?.lowercase().orEmpty()
+    private fun parseIndentBaseEm(value: String, fontScale: Float): Float? {
+        val raw = value.substringBefore('!').trim().lowercase()
         return when {
-            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull() ?: 0f
-            raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull() ?: 0f
-            raw.endsWith("px") -> (raw.removeSuffix("px").toFloatOrNull() ?: 0f) / 16f
-            raw.endsWith("%") -> (raw.removeSuffix("%").toFloatOrNull() ?: 0f) / 100f
-            else -> raw.toFloatOrNull() ?: 0f
-        }
+            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull()
+            raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull()?.times(fontScale)
+            raw.endsWith("px") -> raw.removeSuffix("px").toFloatOrNull()?.div(16f)
+            raw == "0" -> 0f
+            else -> null
+        }?.coerceIn(-8f, 8f)
     }
 
-    private fun parseLineHeight(value: String): Float? {
+    private fun parseLineHeight(value: String, fontScale: Float): Float? {
         val raw = value.substringBefore('!').trim().lowercase()
         return when {
             raw == "normal" -> null
+            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull()?.div(fontScale)
             raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull()
-            raw.endsWith("px") -> (raw.removeSuffix("px").toFloatOrNull() ?: 16f) / 16f
-            raw.endsWith("%") -> (raw.removeSuffix("%").toFloatOrNull() ?: 100f) / 100f
+            raw.endsWith("px") -> raw.removeSuffix("px").toFloatOrNull()?.div(16f * fontScale)
+            raw.endsWith("%") -> raw.removeSuffix("%").toFloatOrNull()?.div(100f)
             else -> raw.toFloatOrNull()
         }?.coerceIn(.7f, 4f)
+    }
+
+    private fun parseBlockMargins(declarations: Map<String, String>, fontScale: Float): Pair<Float, Float> {
+        val shorthand = declarations["margin"]?.substringBefore('!')?.trim()?.split(Regex("\\s+"))
+            ?.filter(String::isNotEmpty).orEmpty()
+        val shorthandTop = shorthand.getOrNull(0)
+        val shorthandBottom = when (shorthand.size) {
+            1, 2 -> shorthand.getOrNull(0)
+            3, 4 -> shorthand.getOrNull(2)
+            else -> null
+        }
+        return parseMarginEm(declarations["margin-top"] ?: shorthandTop, fontScale) to
+            parseMarginEm(declarations["margin-bottom"] ?: shorthandBottom, fontScale)
+    }
+
+    private fun parseMarginEm(value: String?, fontScale: Float): Float {
+        val raw = value?.substringBefore('!')?.trim()?.lowercase().orEmpty()
+        return when {
+            raw.endsWith("rem") -> raw.removeSuffix("rem").toFloatOrNull()?.div(fontScale)
+            raw.endsWith("em") -> raw.removeSuffix("em").toFloatOrNull()
+            raw.endsWith("px") -> raw.removeSuffix("px").toFloatOrNull()?.div(16f * fontScale)
+            raw == "0" || raw == "auto" -> 0f
+            else -> null
+        }?.coerceIn(0f, 8f) ?: 0f
     }
 
     private fun parseWidthFraction(value: String): Float {

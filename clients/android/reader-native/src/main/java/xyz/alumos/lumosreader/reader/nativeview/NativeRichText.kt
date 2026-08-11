@@ -6,7 +6,7 @@ data class NativeTextStyle(
     val italic: Boolean = false,
     val color: Int? = null,
     val alignment: String? = null,
-    val indentEm: Float = 0f,
+    val indentEm: Float? = null,
     val lineHeight: Float? = null,
 )
 
@@ -18,6 +18,8 @@ sealed interface NativeInline {
 data class NativeBlock(
     val inlines: List<NativeInline>,
     val style: NativeTextStyle = NativeTextStyle(),
+    val marginTopEm: Float = 0f,
+    val marginBottomEm: Float = 0f,
 )
 
 data class NativeRichText(val blocks: List<NativeBlock>) {

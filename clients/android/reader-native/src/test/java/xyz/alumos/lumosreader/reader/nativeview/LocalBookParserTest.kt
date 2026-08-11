@@ -25,6 +25,14 @@ class LocalBookParserTest {
         assertEquals("第一章", parsed.chapterAt(0).title)
         assertEquals("第二章", parsed.chapterAt(1).title)
         assertTrue(parsed.chapterAt(0).text.contains("你好&世界"))
+        val plainParagraph = requireNotNull(parsed.chapterAt(0).richText).blocks.first { block ->
+            block.inlines.filterIsInstance<NativeInline.Text>().any { it.value.contains("你好&世界") }
+        }
+        assertEquals(null, plainParagraph.style.indentEm)
+        assertEquals(null, plainParagraph.style.alignment)
+        assertEquals(null, plainParagraph.style.lineHeight)
+        assertEquals(0f, plainParagraph.marginTopEm, .001f)
+        assertEquals(0f, plainParagraph.marginBottomEm, .001f)
         file.delete()
     }
 
@@ -58,16 +66,19 @@ class LocalBookParserTest {
                 <spine><itemref idref="chapter"/></spine></package>
             """.trimIndent())
             entry("OPS/Styles/style.css", """
+                body { line-height: 130%; text-align: justify; }
                 .imgh img { width: 100%; }
-                p { font-size: 2em !important; }
-                h1.part-title { text-align: center; font-size: 1.3em; }
+                p { font-size: 2em !important; text-indent: 2em; line-height: 130%; }
+                p.no-indent { text-indent: 0; }
+                p.normal-height { line-height: normal; }
+                h1.part-title { text-align: center; font-size: 1.3em; line-height: 200%; margin: 1em 0 1.5em; }
                 span.szbig { font-size: 1.5em; }
             """.trimIndent())
             entry("OPS/Styles/other.css", "p { font-size: .5em; }")
             entry("OPS/chapter.xhtml", """
                 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
                 <html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="Styles/style.css"/></head><body><div class="imgh"><img src="images/header.jpg"/></div>
-                <p><strong>bold</strong><em>italic</em>所有人都会死，包括我。</p><h1 class="part-title">第一部<br/><span class="szbig">小丑</span></h1></body></html>
+                <p><strong>bold</strong><em>italic</em>所有人都会死，包括我。</p><p class="no-indent">不缩进</p><p class="normal-height">正常行高</p><h1 class="part-title">第一部<br/><span class="szbig">小丑</span></h1></body></html>
             """.trimIndent())
             entry("OPS/images/header.jpg", "not-a-real-image")
         }
@@ -82,6 +93,23 @@ class LocalBookParserTest {
         assertTrue(rich.blocks.flatMap { it.inlines }.any { it is NativeInline.Text && it.value == "bold" && it.style.bold })
         assertTrue(rich.blocks.flatMap { it.inlines }.any { it is NativeInline.Text && it.value == "italic" && it.style.italic })
         assertTrue(rich.blocks.flatMap { it.inlines }.filterIsInstance<NativeInline.Text>().any { it.style.fontScale > 1f })
+        val prose = rich.blocks.first { block ->
+            block.inlines.filterIsInstance<NativeInline.Text>().any { it.value.contains("所有人都会死") }
+        }
+        val noIndent = rich.blocks.first { block ->
+            block.inlines.filterIsInstance<NativeInline.Text>().any { it.value.contains("不缩进") }
+        }
+        val normalHeight = rich.blocks.first { block ->
+            block.inlines.filterIsInstance<NativeInline.Text>().any { it.value.contains("正常行高") }
+        }
+        val title = rich.blocks.first { it.style.alignment == "center" }
+        assertEquals(4f, prose.style.indentEm!!, .001f)
+        assertEquals(1.3f, prose.style.lineHeight!!, .001f)
+        assertEquals(0f, noIndent.style.indentEm!!, .001f)
+        assertEquals(null, normalHeight.style.lineHeight)
+        assertEquals(2f, title.style.lineHeight!!, .001f)
+        assertEquals(1f, title.marginTopEm, .001f)
+        assertEquals(1.5f, title.marginBottomEm, .001f)
         val firstImage = rich.blocks.indexOfFirst { it.inlines.any { inline -> inline is NativeInline.Image } }
         val firstText = rich.blocks.indexOfFirst { it.inlines.any { inline -> inline is NativeInline.Text && inline.value.contains("所有人都会死") } }
         assertTrue(firstImage in 0 until firstText)
