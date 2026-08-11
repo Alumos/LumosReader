@@ -180,6 +180,37 @@ private fun cacheKey(bookId: String, version: String = ""): String {
 fun publicCacheName(bookId: String, format: String, version: String = ""): String =
     "${cacheKey(bookId, version)}.${safeCacheFormat(format)}"
 
+private val INVALID_BOOK_CACHE_NAME = Regex("[\\u0000-\\u001f<>:\"/\\\\|?*]")
+
+internal fun sourceCacheName(fileName: String, bookId: String, format: String, version: String = ""): String {
+    val extension = safeCacheFormat(format)
+    val base = Normalizer.normalize(
+        fileName.replace('\\', '/').substringAfterLast('/').trim(),
+        Normalizer.Form.NFC,
+    ).replace(INVALID_BOOK_CACHE_NAME, "_").trim(' ', '.')
+    return base.takeIf { it.isNotEmpty() && it.substringAfterLast('.', "").equals(extension, true) }
+        ?: publicCacheName(bookId, format, version)
+}
+
+internal fun conflictingCacheName(name: String, bookId: String): String {
+    val suffix = bookId.filter(Char::isLetterOrDigit).take(8).ifBlank { "book" }
+    val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+    return name.substring(0, dot) + "-$suffix" + name.substring(dot)
+}
+
+internal fun availablePublicName(
+    fileName: String,
+    bookId: String,
+    format: String,
+    version: String = "",
+    occupied: (String) -> Boolean,
+): String {
+    val source = sourceCacheName(fileName, bookId, format, version)
+    if (!occupied(source)) return source
+    val conflict = conflictingCacheName(source, bookId)
+    return if (!occupied(conflict)) conflict else publicCacheName(bookId, format, version)
+}
+
 private const val BOOK_CACHE_RELATIVE_PATH = "Download/LumosReader/BooksCache/"
 private val BOOK_CACHE_LEGACY_DIRECTORY by lazy {
     File(
@@ -209,9 +240,30 @@ class ReaderCache(private val context: Context) {
     private fun managedSizeBytes(): Long = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
     fun file(bookId: String, extension: String, version: String = ""): File = File(directory, publicCacheName(bookId, extension, version))
 
-    fun isPublicCached(book: Book): Boolean = (Build.VERSION.SDK_INT >= 29 && publicMediaUri(book, true) != null) || publicLegacyFile(book).let {
-        it.isFile && (book.size.toLong() <= 0L || it.length() == book.size.toLong())
+    private fun publicMapKey(book: Book) = cacheKey(book.id, book.modified)
+    private fun publicNameKey(book: Book) = "public_cache_name:${publicMapKey(book)}"
+    private fun publicUriKey(book: Book) = "public_cache_uri:${publicMapKey(book)}"
+    private fun mappedPublicName(book: Book) = prefs.getString(publicNameKey(book), null)
+    private fun mappedPublicUri(book: Book) = prefs.getString(publicUriKey(book), null)?.let(Uri::parse)
+    private fun publicNameOwnedByOther(book: Book, name: String): Boolean = prefs.all.any { (key, value) ->
+        key.startsWith("public_cache_name:") && key != publicNameKey(book) && value == name
     }
+    private fun rememberPublic(book: Book, name: String, uri: Uri? = null) {
+        prefs.edit().putString(publicNameKey(book), name).apply {
+            if (uri == null) remove(publicUriKey(book)) else putString(publicUriKey(book), uri.toString())
+        }.apply()
+    }
+    private fun forgetPublic(book: Book) = prefs.edit().remove(publicNameKey(book)).remove(publicUriKey(book)).apply()
+
+    private fun availablePublicName(book: Book, occupied: (String) -> Boolean): String {
+        return availablePublicName(book.fileName, book.id, book.format, book.modified) { name ->
+            publicNameOwnedByOther(book, name) || occupied(name)
+        }
+    }
+
+    fun isPublicCached(book: Book): Boolean =
+        (Build.VERSION.SDK_INT >= 29 && resolvePublicMediaUri(book, true) != null) ||
+            resolvePublicLegacyFile(book, true) != null
 
     fun publishDownloadedBook(book: Book, source: File): Boolean {
         require(source.isFile)
@@ -221,13 +273,25 @@ class ReaderCache(private val context: Context) {
     }
 
     fun deletePublicCache(book: Book): Boolean {
+        val media = if (Build.VERSION.SDK_INT >= 29) resolvePublicMediaUri(book, false) else null
+        val legacy = if (media == null) resolvePublicLegacyFile(book, false) else null
         val privateFile = file(book.id, book.format, book.modified)
         var deleted = privateFile.delete()
-        File(privateFile.parentFile, "${privateFile.name}.part").takeIf(File::exists)?.let { deleted = it.delete() || deleted }
-        if (Build.VERSION.SDK_INT >= 29) {
-            publicMediaUris(book, false, includePending = true).forEach { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
+        File(privateFile.parentFile, "${privateFile.name}.part").takeIf(File::exists)?.let {
+            deleted = it.delete() || deleted
         }
-        publicLegacyFile(book).takeIf(File::exists)?.let { deleted = it.delete() || deleted }
+        media?.let { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
+        if (Build.VERSION.SDK_INT >= 29) {
+            val oldName = publicCacheName(book.id, book.format, book.modified)
+            publicMediaUris(oldName, book.size.toLong(), false, includePending = true)
+                .filterNot { it == media }
+                .forEach { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
+        }
+        legacy?.takeIf(File::exists)?.let { deleted = it.delete() || deleted }
+        publicLegacyFile(publicCacheName(book.id, book.format, book.modified)).takeIf(File::exists)?.let {
+            deleted = it.delete() || deleted
+        }
+        forgetPublic(book)
         return deleted
     }
 
@@ -236,21 +300,23 @@ class ReaderCache(private val context: Context) {
         val expected = book.size.toLong()
         if (target.isFile && (expected <= 0L || target.length() == expected)) return true
         if (Build.VERSION.SDK_INT >= 29) {
-            publicMediaUri(book, true)?.let { uri ->
+            resolvePublicMediaUri(book, true)?.let { uri ->
                 runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()?.let { input ->
                     return atomicCopy(input, target, expected)
                 }
             }
         }
-        publicLegacyFile(book).takeIf { it.isFile && (expected <= 0L || it.length() == expected) }?.inputStream()?.let {
-            return atomicCopy(it, target, expected)
-        }
+        resolvePublicLegacyFile(book, true)?.inputStream()?.let { return atomicCopy(it, target, expected) }
         return false
     }
 
     private fun publishMediaStore(book: Book, source: File): Boolean {
         val resolver = context.contentResolver
-        val finalName = publicCacheName(book.id, book.format, book.modified)
+        val previous = resolvePublicMediaUri(book, true)
+        val expected = book.size.toLong()
+        val finalName = mappedPublicName(book) ?: availablePublicName(book) { name ->
+            publicMediaUris(name, expected, false, includePending = true).any { it != previous }
+        }
         val values = android.content.ContentValues().apply {
             put(MEDIA_DISPLAY_NAME, "$finalName.${UUID.randomUUID()}.part")
             put(MEDIA_RELATIVE_PATH, BOOK_CACHE_RELATIVE_PATH)
@@ -268,22 +334,34 @@ class ReaderCache(private val context: Context) {
             values.put(MEDIA_MIME_TYPE, bookMime(book.format))
             values.put(MEDIA_IS_PENDING, 0)
             check(resolver.update(uri, values, null, null) == 1) { "cannot publish public cache" }
+            check(validPublicMediaUri(uri, source.length(), true)) { "cannot verify public cache" }
+            rememberPublic(book, finalName, uri)
         } catch (error: Throwable) {
             resolver.delete(uri, null, null)
             throw error
         }
-        publicMediaUris(book, false).filterNot { it == uri }.forEach { old -> runCatching { resolver.delete(old, null, null) } }
+        previous?.takeIf { it != uri }?.let { runCatching { resolver.delete(it, null, null) } }
+        val oldName = publicCacheName(book.id, book.format, book.modified)
+        publicMediaUris(oldName, expected, false, includePending = true)
+            .filterNot { it == uri }
+            .forEach { runCatching { resolver.delete(it, null, null) } }
         return true
     }
 
     private fun publishLegacy(book: Book, source: File): Boolean {
         BOOK_CACHE_LEGACY_DIRECTORY.mkdirs()
-        val target = publicLegacyFile(book)
+        val previous = resolvePublicLegacyFile(book, true)
+        val finalName = mappedPublicName(book) ?: availablePublicName(book) { name ->
+            publicLegacyFile(name).let { it.exists() && it != previous }
+        }
+        val target = publicLegacyFile(finalName)
         val part = File(target.parentFile, "${target.name}.part")
         part.delete()
         source.copyTo(part, overwrite = true)
         check(part.length() == source.length()) { "cannot publish public cache" }
         replaceFile(part, target)
+        rememberPublic(book, finalName)
+        previous?.takeIf { it != target }?.delete()
         return true
     }
 
@@ -317,30 +395,117 @@ class ReaderCache(private val context: Context) {
         }
     }
 
-    private fun publicLegacyFile(book: Book) = File(BOOK_CACHE_LEGACY_DIRECTORY, publicCacheName(book.id, book.format, book.modified))
+    private fun publicLegacyFile(name: String) = File(BOOK_CACHE_LEGACY_DIRECTORY, name)
 
-    private fun publicMediaUri(book: Book, requireComplete: Boolean): Uri? = publicMediaUris(book, requireComplete).firstOrNull()
+    private fun validPublicLegacyFile(file: File, expected: Long, requireComplete: Boolean): Boolean =
+        file.isFile && (!requireComplete || expected <= 0L || file.length() == expected)
 
-    private fun publicMediaUris(book: Book, requireComplete: Boolean, includePending: Boolean = false): List<Uri> = runCatching {
-        val resolver = context.contentResolver
-        resolver.query(
+    private fun resolvePublicLegacyFile(book: Book, requireComplete: Boolean): File? {
+        val expected = book.size.toLong()
+        mappedPublicName(book)?.let { name ->
+            publicLegacyFile(name).takeIf { validPublicLegacyFile(it, expected, requireComplete) }?.let { file ->
+                rememberPublic(book, name)
+                return file
+            }
+        }
+
+        val oldName = publicCacheName(book.id, book.format, book.modified)
+        val old = publicLegacyFile(oldName)
+        if (validPublicLegacyFile(old, expected, requireComplete = true)) {
+            val targetName = availablePublicName(book) { name ->
+                publicLegacyFile(name).let { it.exists() && it != old }
+            }
+            val target = publicLegacyFile(targetName)
+            val selected = if (target != old && !target.exists() && old.renameTo(target)) target else old
+            rememberPublic(book, selected.name)
+            return selected
+        }
+
+        if (expected > 0L) {
+            val source = sourceCacheName(book.fileName, book.id, book.format, book.modified)
+            listOf(source, conflictingCacheName(source, book.id)).distinct().forEach { name ->
+                if (publicNameOwnedByOther(book, name)) return@forEach
+                publicLegacyFile(name).takeIf { validPublicLegacyFile(it, expected, requireComplete = true) }?.let { file ->
+                    rememberPublic(book, name)
+                    return file
+                }
+            }
+        }
+        forgetPublic(book)
+        return null
+    }
+
+    private fun publicMediaUris(
+        name: String,
+        expectedSize: Long,
+        requireComplete: Boolean,
+        includePending: Boolean = false,
+    ): List<Uri> = runCatching {
+        context.contentResolver.query(
             DOWNLOADS_URI,
             arrayOf(MEDIA_ID, MEDIA_SIZE, MEDIA_IS_PENDING),
             "$MEDIA_RELATIVE_PATH = ? AND $MEDIA_DISPLAY_NAME = ?",
-            arrayOf(BOOK_CACHE_RELATIVE_PATH, publicCacheName(book.id, book.format, book.modified)),
+            arrayOf(BOOK_CACHE_RELATIVE_PATH, name),
             "$MEDIA_ID DESC",
         )?.use { cursor ->
-            val matches = mutableListOf<Uri>()
-            while (cursor.moveToNext()) {
-                if (!includePending && !cursor.isNull(2) && cursor.getInt(2) != 0) continue
-                val size = cursor.getLong(1)
-                if (!requireComplete || book.size.toLong() <= 0L || size == book.size.toLong()) {
-                    matches += ContentUris.withAppendedId(DOWNLOADS_URI, cursor.getLong(0))
+            buildList {
+                while (cursor.moveToNext()) {
+                    if (!includePending && !cursor.isNull(2) && cursor.getInt(2) != 0) continue
+                    if (!requireComplete || expectedSize <= 0L || cursor.getLong(1) == expectedSize) {
+                        add(ContentUris.withAppendedId(DOWNLOADS_URI, cursor.getLong(0)))
+                    }
                 }
             }
-            matches
+        }.orEmpty()
+    }.getOrDefault(emptyList())
+
+    private fun validPublicMediaUri(uri: Uri, expectedSize: Long, requireComplete: Boolean): Boolean = runCatching {
+        context.contentResolver.query(uri, arrayOf(MEDIA_SIZE, MEDIA_IS_PENDING), null, null, null)?.use { cursor ->
+            cursor.moveToFirst() && (cursor.isNull(1) || cursor.getInt(1) == 0) &&
+                (!requireComplete || expectedSize <= 0L || cursor.getLong(0) == expectedSize)
+        } == true
+    }.getOrDefault(false)
+
+    private fun resolvePublicMediaUri(book: Book, requireComplete: Boolean): Uri? {
+        val expected = book.size.toLong()
+        mappedPublicUri(book)
+            ?.takeIf { validPublicMediaUri(it, expected, requireComplete) }
+            ?.let { return it }
+
+        mappedPublicName(book)?.let { name ->
+            publicMediaUris(name, expected, requireComplete).firstOrNull()?.let { uri ->
+                rememberPublic(book, name, uri)
+                return uri
+            }
         }
-    }.getOrNull().orEmpty()
+
+        val oldName = publicCacheName(book.id, book.format, book.modified)
+        publicMediaUris(oldName, expected, requireComplete = true).firstOrNull()?.let { uri ->
+            val targetName = availablePublicName(book) { name ->
+                publicMediaUris(name, expected, requireComplete = false, includePending = true).any { it != uri }
+            }
+            val finalName = if (targetName == oldName) oldName else runCatching {
+                val values = android.content.ContentValues().apply { put(MEDIA_DISPLAY_NAME, targetName) }
+                if (context.contentResolver.update(uri, values, null, null) == 1) targetName else oldName
+            }.getOrDefault(oldName)
+            rememberPublic(book, finalName, uri)
+            return uri
+        }
+
+        if (expected > 0L) {
+            val source = sourceCacheName(book.fileName, book.id, book.format, book.modified)
+            listOf(source, conflictingCacheName(source, book.id)).distinct().forEach { name ->
+                if (publicNameOwnedByOther(book, name)) return@forEach
+                publicMediaUris(name, expected, requireComplete = true).firstOrNull()?.let { uri ->
+                    rememberPublic(book, name, uri)
+                    return uri
+                }
+            }
+        }
+        forgetPublic(book)
+        return null
+    }
+
     fun epubIndex(bookId: String, bookSize: Long, version: String = ""): ByteArray? {
         val target = epubIndexFile(bookId, bookSize, version)
         return target.takeIf(File::isFile)?.let { runCatching { it.readBytes().also { touch(target) } }.getOrNull() }
@@ -460,6 +625,11 @@ class ReaderCache(private val context: Context) {
             uris.forEach { if (context.contentResolver.delete(it, null, null) <= 0) success = false }
         }
         if (!BOOK_CACHE_LEGACY_DIRECTORY.deleteRecursively()) success = false
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith("public_cache_name:") || it.startsWith("public_cache_uri:") }
+            .forEach(editor::remove)
+        editor.apply()
         return success
     }
 
