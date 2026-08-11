@@ -724,11 +724,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         documentImageView?.setPageAnimation(activeAnimation())
     }
 
-    private fun builtInTemplates(): List<Pair<String, ReaderSettings>> = listOf(
-        "舒适" to settings.copy(templateName = "舒适", fontSize = 19, lineSpacing = 1.70f, margin = 28, customSpacing = true, customMargins = false, paragraphSpacing = 4f, indent = 2, alignment = "justify", background = "white"),
-        "大字护眼" to settings.copy(templateName = "大字护眼", fontSize = 23, lineSpacing = 1.82f, margin = 34, customSpacing = true, customMargins = false, letterSpacing = .01f, paragraphSpacing = 5f, indent = 2, alignment = "justify", background = if (einkMode) "white" else "green"),
-        "紧凑" to settings.copy(templateName = "紧凑", fontSize = 17, lineSpacing = 1.42f, margin = 22, customSpacing = true, customMargins = false, paragraphSpacing = 2f, indent = 0, alignment = "left", background = "white"),
-    )
+    private fun builtInTemplates(): List<Pair<String, ReaderSettings>> = builtInReaderTemplates(settings, einkMode)
 
     private fun applyTextSettings(view: NativeTextPageView) {
         val background = when (if (einkMode) "white" else settings.background) {

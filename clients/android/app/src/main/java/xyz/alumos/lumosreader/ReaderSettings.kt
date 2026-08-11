@@ -24,6 +24,63 @@ data class ReaderSettings(
     val templateName: String = "舒适阅读",
 )
 
+internal fun builtInReaderTemplates(base: ReaderSettings, einkMode: Boolean): List<Pair<String, ReaderSettings>> = listOf(
+    "舒适" to base.copy(
+        templateName = "舒适",
+        fontSize = 19,
+        lineSpacing = 1.60f,
+        margin = 28,
+        customSpacing = true,
+        customMargins = false,
+        topMargin = 24,
+        bottomMargin = 28,
+        leftMargin = 28,
+        rightMargin = 28,
+        letterSpacing = 0f,
+        wordSpacing = 1f,
+        paragraphSpacing = 2f,
+        indent = 2,
+        alignment = "justify",
+        background = "white",
+    ),
+    "大字护眼" to base.copy(
+        templateName = "大字护眼",
+        fontSize = 23,
+        lineSpacing = 1.65f,
+        margin = 32,
+        customSpacing = true,
+        customMargins = false,
+        topMargin = 24,
+        bottomMargin = 28,
+        leftMargin = 32,
+        rightMargin = 32,
+        letterSpacing = .01f,
+        wordSpacing = 1f,
+        paragraphSpacing = 3f,
+        indent = 2,
+        alignment = "justify",
+        background = if (einkMode) "white" else "green",
+    ),
+    "紧凑" to base.copy(
+        templateName = "紧凑",
+        fontSize = 17,
+        lineSpacing = 1.42f,
+        margin = 22,
+        customSpacing = true,
+        customMargins = false,
+        topMargin = 24,
+        bottomMargin = 28,
+        leftMargin = 22,
+        rightMargin = 22,
+        letterSpacing = 0f,
+        wordSpacing = 1f,
+        paragraphSpacing = 0f,
+        indent = 2,
+        alignment = "justify",
+        background = "white",
+    ),
+)
+
 class ReaderSettingsStore(context: Context) {
     private val context = context
     private val prefs = context.getSharedPreferences("lumos_reader", Context.MODE_PRIVATE)

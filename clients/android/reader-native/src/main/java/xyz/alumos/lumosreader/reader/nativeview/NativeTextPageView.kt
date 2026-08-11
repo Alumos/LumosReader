@@ -46,12 +46,16 @@ class NativeTextPageView(context: Context) : View(context) {
         val textColor: Int,
     )
 
+    private data class RenderedChapter(val text: CharSequence, val slices: List<NativeLayoutSlice>)
+    private data class PositionedLayout(val value: StaticLayout, val top: Int, val lineCount: Int)
+
     private val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private var content = ""
     private var chapterTitle = ""
     private var richText: NativeRichText? = null
     private var richImages: Map<String, android.graphics.Bitmap> = emptyMap()
-    private var layout: StaticLayout? = null
+    private var layouts: List<PositionedLayout> = emptyList()
+    private var contentHeight = 0
     private var starts = intArrayOf(0)
     private var contentLeft = 0
     private var contentRight = 0
@@ -168,7 +172,16 @@ class NativeTextPageView(context: Context) : View(context) {
         rebuild(if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1))
 
     private fun rebuild(fraction: Double = if (pageCount <= 1) 0.0 else page.toDouble() / (pageCount - 1)) {
-        if (width <= 0 || height <= 0 || (content.isEmpty() && chapterTitle.isEmpty() && richText == null)) return
+        if (content.isEmpty() && chapterTitle.isEmpty() && richText?.blocks?.isNotEmpty() != true) {
+            layouts = emptyList()
+            contentHeight = 0
+            starts = intArrayOf(0)
+            page = 0
+            invalidate()
+            onPageChanged?.invoke(page, pageCount)
+            return
+        }
+        if (width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density
         val left = (style.leftPaddingDp * density).roundToInt().coerceAtLeast(0)
         val right = (style.rightPaddingDp * density).roundToInt().coerceAtLeast(0)
@@ -178,61 +191,85 @@ class NativeTextPageView(context: Context) : View(context) {
         paint.typeface = style.textTypeface
         paint.color = style.textColor
         paint.letterSpacing = style.letterSpacing
+        val plainIndent = effectivePlainIndent(style.indentCharacters, style.alignment)
         val body = content.lineSequence().joinToString("\n") { line ->
-            val spaced = if (style.wordSpacing > 1f) line.replace(" ", " ".repeat(style.wordSpacing.toInt().coerceIn(1, 4))) else line
-            if (style.indentCharacters > 0 && spaced.isNotBlank()) "　".repeat(style.indentCharacters.coerceIn(0, 8)) + spaced else spaced
+            val spaced = wordSpaced(line)
+            if (plainIndent > 0 && spaced.isNotBlank()) "　".repeat(plainIndent) + spaced else spaced
         }
         val renderedText = if (chapterTitle.isBlank()) body else "$chapterTitle\n\n$body"
-        val plainRendered = SpannableString(renderedText).apply {
-            if (chapterTitle.isNotBlank()) setSpan(TitleSpan(style.titleTypeface), 0, chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
         val contentWidth = (width - contentLeft - contentRight).coerceAtLeast(1)
-        val rendered: CharSequence = richText?.let { buildRichText(it, contentWidth) } ?: plainRendered
-        val builder = StaticLayout.Builder.obtain(rendered, 0, rendered.length, paint, contentWidth)
-            .setAlignment(when (style.alignment) {
-                "center" -> Layout.Alignment.ALIGN_CENTER
-                "right" -> Layout.Alignment.ALIGN_OPPOSITE
-                else -> Layout.Alignment.ALIGN_NORMAL
-            })
-            .setLineSpacing(style.paragraphSpacingDp * density, style.lineSpacing)
-            .setIncludePad(false)
-        applyJustification(builder, style.alignment == "justify" || richText?.blocks?.any { it.style.alignment == "justify" } == true)
-        layout = builder.build()
+        val baseLineHeightPx = paint.fontMetricsInt.let { (it.descent - it.ascent).coerceAtLeast(1) }
+        val rich = richText
+        val rendered = rich?.let { buildRichText(it, contentWidth, baseLineHeightPx) } ?: run {
+            val text = buildPlainText(renderedText, baseLineHeightPx)
+            RenderedChapter(text, listOf(NativeLayoutSlice(0, text.length, style.alignment == "justify")))
+        }
+        // StaticLayout justification is global and ignores paragraph AlignmentSpan values.
+        var layoutTop = 0
+        layouts = rendered.slices.mapNotNull { slice ->
+            val text = rendered.text.subSequence(slice.start, slice.end)
+            if (text.isEmpty()) return@mapNotNull null
+            val builder = StaticLayout.Builder.obtain(text, 0, text.length, paint, contentWidth)
+                .setAlignment(layoutAlignment(style.alignment))
+                .setLineSpacing(0f, 1f)
+                .setIncludePad(false)
+            applyJustification(builder, slice.justified)
+            val value = builder.build()
+            val lineCount = nativeVisibleLineCount(value.lineCount, text.last() == '\n')
+            PositionedLayout(value, layoutTop, lineCount).also {
+                layoutTop += value.getLineTop(lineCount)
+            }
+        }
+        contentHeight = layoutTop
         val top = (style.topPaddingDp * density).roundToInt().coerceAtLeast(0)
         val bottom = (style.bottomPaddingDp * density).roundToInt().coerceAtLeast(0)
         val pageHeight = (height - top - bottom).coerceAtLeast(1)
-        val current = requireNotNull(layout)
-        val pages = mutableListOf(0)
-        var line = 0
-        while (line < current.lineCount) {
-            val pageTop = current.getLineTop(line)
-            var next = line + 1
-            while (next < current.lineCount && current.getLineBottom(next) <= pageTop + pageHeight) next++
-            if (next >= current.lineCount) break
-            pages += next
-            line = next
+        val lineTops = mutableListOf<Int>()
+        val lineBottoms = mutableListOf<Int>()
+        layouts.forEach { positioned ->
+            repeat(positioned.lineCount) { line ->
+                lineTops += positioned.top + positioned.value.getLineTop(line)
+                lineBottoms += positioned.top + positioned.value.getLineBottom(line)
+            }
         }
-        starts = pages.toIntArray()
+        starts = nativePageStarts(lineTops, lineBottoms, pageHeight).toIntArray()
         page = ((starts.size - 1) * fraction).toInt().coerceIn(starts.indices)
         invalidate()
         onPageChanged?.invoke(page, pageCount)
     }
 
-    private fun buildRichText(value: NativeRichText, contentWidth: Int): SpannableStringBuilder {
+    private fun wordSpaced(value: String): String =
+        if (style.wordSpacing > 1f) value.replace(" ", " ".repeat(style.wordSpacing.toInt().coerceIn(1, 4))) else value
+
+    private fun layoutAlignment(value: String): Layout.Alignment = when (value) {
+        "center" -> Layout.Alignment.ALIGN_CENTER
+        "right" -> Layout.Alignment.ALIGN_OPPOSITE
+        else -> Layout.Alignment.ALIGN_NORMAL
+    }
+
+    private fun buildRichText(value: NativeRichText, contentWidth: Int, baseLineHeightPx: Int): RenderedChapter {
         val result = SpannableStringBuilder()
         val showTitle = chapterTitle.isNotBlank() && !value.plainText.trimStart().startsWith(chapterTitle)
         if (showTitle) {
             val start = result.length
             result.append(chapterTitle).append("\n\n")
             result.setSpan(TitleSpan(style.titleTypeface), start, start + chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            result.setSpan(
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, TITLE_FONT_SCALE, style.lineSpacing)),
+                start,
+                result.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
         }
+        val prefixLength = result.length
+        val blockLengths = ArrayList<Int>(value.blocks.size)
         value.blocks.forEachIndexed { index, block ->
             val blockStart = result.length
             block.inlines.forEach { inline ->
                 when (inline) {
                     is NativeInline.Text -> {
                         val start = result.length
-                        result.append(inline.value)
+                        result.append(wordSpaced(inline.value))
                         applyInlineStyle(result, start, result.length, inline.style)
                     }
                     is NativeInline.Image -> {
@@ -244,11 +281,48 @@ class NativeTextPageView(context: Context) : View(context) {
                     }
                 }
             }
-            if (index != value.blocks.lastIndex) result.append('\n')
-            val blockEnd = result.length
-            applyBlockStyle(result, blockStart, blockEnd, block.style)
+            blockLengths += result.length - blockStart
+            if (index < value.blocks.lastIndex) result.append('\n')
         }
-        return result
+
+        val ranges = nativeBlockRanges(prefixLength, blockLengths)
+        value.blocks.forEachIndexed { index, block ->
+            val range = ranges[index]
+            val next = value.blocks.getOrNull(index + 1)
+            val alignment = block.style.alignment ?: style.alignment
+            val imageOnly = block.inlines.none { it is NativeInline.Text && it.value.isNotBlank() }
+            applyBlockStyle(
+                result,
+                range.start,
+                range.end,
+                alignment,
+                effectiveIndent(style.indentCharacters, block.style.indentEm, alignment, imageOnly),
+                absoluteLineHeightPx(
+                    baseLineHeightPx,
+                    maxTextFontScale(block),
+                    effectiveLineHeight(style.lineSpacing, block.style.lineHeight),
+                ),
+            )
+
+            if (next != null) {
+                val previousBottomPx = (block.marginBottomEm * block.style.fontScale * paint.textSize).roundToInt()
+                val nextTopPx = (next.marginTopEm * next.style.fontScale * paint.textSize).roundToInt()
+                val userPx = (style.paragraphSpacingDp * resources.displayMetrics.density).roundToInt()
+                val extra = effectiveParagraphSpacing(userPx, previousBottomPx, nextTopPx)
+                if (extra > 0 && range.separator != null) {
+                    result.setSpan(ParagraphSpacingSpan(extra), range.separator, range.separator + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }
+        return RenderedChapter(
+            result,
+            nativeLayoutSlices(
+                textLength = result.length,
+                blockRanges = ranges,
+                justifiedBlocks = value.blocks.map { (it.style.alignment ?: style.alignment) == "justify" },
+                defaultJustified = style.alignment == "justify",
+            ),
+        )
     }
 
     private fun applyInlineStyle(result: SpannableStringBuilder, start: Int, end: Int, value: NativeTextStyle) {
@@ -258,15 +332,65 @@ class NativeTextPageView(context: Context) : View(context) {
         value.color?.let { result.setSpan(ForegroundColorSpan(it), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
     }
 
-    private fun applyBlockStyle(result: SpannableStringBuilder, start: Int, end: Int, value: NativeTextStyle) {
+    private fun applyBlockStyle(
+        result: SpannableStringBuilder,
+        start: Int,
+        end: Int,
+        alignment: String,
+        indentEm: Float,
+        lineHeightPx: Int,
+    ) {
         if (end <= start) return
-        when (value.alignment) {
-            "center" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_CENTER), start, end, Spanned.SPAN_PARAGRAPH)
-            "right" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_OPPOSITE), start, end, Spanned.SPAN_PARAGRAPH)
-            "left" -> result.setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_NORMAL), start, end, Spanned.SPAN_PARAGRAPH)
+        result.setSpan(AlignmentSpan.Standard(layoutAlignment(alignment)), start, end, Spanned.SPAN_PARAGRAPH)
+        if (indentEm != 0f) {
+            result.setSpan(
+                LeadingMarginSpan.Standard((indentEm * paint.textSize).roundToInt(), 0),
+                start,
+                end,
+                Spanned.SPAN_PARAGRAPH,
+            )
         }
-        if (value.indentEm > 0f) result.setSpan(LeadingMarginSpan.Standard((value.indentEm * paint.textSize).roundToInt(), 0), start, end, Spanned.SPAN_PARAGRAPH)
-        value.lineHeight?.let { result.setSpan(RelativeLineHeightSpan(it), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+        result.setSpan(
+            AbsoluteLineHeightSpan(lineHeightPx),
+            start,
+            end,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+        )
+    }
+
+    private fun buildPlainText(value: String, baseLineHeightPx: Int): SpannableString = SpannableString(value).apply {
+        val bodyStart = if (chapterTitle.isBlank()) 0 else (chapterTitle.length + 2).coerceAtMost(value.length)
+        if (chapterTitle.isNotBlank()) {
+            setSpan(TitleSpan(style.titleTypeface), 0, chapterTitle.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, TITLE_FONT_SCALE, style.lineSpacing)),
+                0,
+                bodyStart,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
+        }
+        if (bodyStart < value.length) {
+            setSpan(
+                AbsoluteLineHeightSpan(absoluteLineHeightPx(baseLineHeightPx, 1f, style.lineSpacing)),
+                bodyStart,
+                value.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
+        }
+        val extra = (style.paragraphSpacingDp * resources.displayMetrics.density).roundToInt()
+        if (extra <= 0) return@apply
+        var lineStart = 0
+        while (lineStart < value.length) {
+            val separator = value.indexOf('\n', lineStart)
+            if (separator < 0) break
+            val nextEnd = value.indexOf('\n', separator + 1).let { if (it < 0) value.length else it }
+            if (value.substring(lineStart, separator).isNotBlank() &&
+                value.substring(separator + 1, nextEnd).isNotBlank()
+            ) {
+                setSpan(ParagraphSpacingSpan(extra), separator, separator + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            lineStart = separator + 1
+        }
     }
 
     private fun bitmapSpan(bitmap: android.graphics.Bitmap, widthFraction: Float, contentWidth: Int): ImageSpan {
@@ -277,15 +401,29 @@ class NativeTextPageView(context: Context) : View(context) {
         return ImageSpan(drawable, ImageSpan.ALIGN_BASELINE)
     }
 
-    private class RelativeLineHeightSpan(private val multiplier: Float) : LineHeightSpan {
+    private class AbsoluteLineHeightSpan(private val targetHeightPx: Int) : LineHeightSpan {
+        override fun chooseHeight(
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            spanstartv: Int,
+            v: Int,
+            fm: android.graphics.Paint.FontMetricsInt,
+        ) {
+            val replacements = (text as? Spanned)?.getSpans(start, end, ReplacementSpan::class.java).orEmpty()
+            if (replacements.isNotEmpty()) return
+            val (ascent, descent) = absoluteLineMetrics(fm.ascent, fm.descent, targetHeightPx)
+            fm.ascent = ascent
+            fm.descent = descent
+        }
+    }
+
+    private class ParagraphSpacingSpan(private val extraPx: Int) : LineHeightSpan {
         override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: android.graphics.Paint.FontMetricsInt) {
-            val current = fm.descent - fm.ascent
-            val target = (current * multiplier.coerceIn(.7f, 4f)).roundToInt()
-            val extra = target - current
-            fm.descent += extra / 2
-            fm.bottom += extra / 2
-            fm.ascent -= extra - extra / 2
-            fm.top -= extra - extra / 2
+            val separator = (text as? Spanned)?.getSpanStart(this) ?: return
+            val extra = paragraphSpacingForLine(extraPx, separator, start, end)
+            fm.descent += extra
+            fm.bottom += extra
         }
     }
 
@@ -320,7 +458,7 @@ class NativeTextPageView(context: Context) : View(context) {
         override fun updateMeasureState(paint: TextPaint) = apply(paint)
         private fun apply(paint: TextPaint) {
             paint.typeface = face ?: Typeface.DEFAULT_BOLD
-            paint.textSize *= 1.22f
+            paint.textSize *= TITLE_FONT_SCALE
         }
     }
 
@@ -347,10 +485,10 @@ class NativeTextPageView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val current = layout ?: return
+        if (layouts.isEmpty()) return
         val density = resources.displayMetrics.density
-        val pageTop = current.getLineTop(starts[page]).toFloat()
-        val pageBottom = starts.getOrNull(page + 1)?.let(current::getLineTop)?.toFloat() ?: current.height.toFloat()
+        val pageTop = starts[page].toFloat()
+        val pageBottom = starts.getOrNull(page + 1)?.toFloat() ?: contentHeight.toFloat()
         canvas.save()
         val top = (style.topPaddingDp * density).roundToInt().toFloat()
         val bottom = (style.bottomPaddingDp * density).roundToInt().toFloat()
@@ -358,8 +496,17 @@ class NativeTextPageView(context: Context) : View(context) {
         // exact viewport. This keeps the two horizontal margins truly symmetric.
         canvas.clipRect(contentLeft.toFloat(), top, (width - contentRight).toFloat(), height - bottom)
         canvas.translate(contentLeft.toFloat(), top - pageTop)
-        canvas.clipRect(0f, pageTop, current.width.toFloat(), pageBottom)
-        current.draw(canvas)
+        canvas.clipRect(0f, pageTop, (width - contentLeft - contentRight).coerceAtLeast(1).toFloat(), pageBottom)
+        layouts.forEach { positioned ->
+            val layoutBottom = positioned.top + positioned.value.getLineTop(positioned.lineCount)
+            if (positioned.top < pageBottom && layoutBottom > pageTop) {
+                canvas.save()
+                canvas.translate(0f, positioned.top.toFloat())
+                canvas.clipRect(0f, 0f, positioned.value.width.toFloat(), (layoutBottom - positioned.top).toFloat())
+                positioned.value.draw(canvas)
+                canvas.restore()
+            }
+        }
         canvas.restore()
     }
 

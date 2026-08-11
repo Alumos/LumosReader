@@ -11,5 +11,6 @@
 /clients/android/rust/target/
 /clients/android/**/*.jks
 /clients/android/**/*.keystore
+/.worktrees/
 !.gitkeep
 .DS_Store
