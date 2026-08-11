@@ -28,6 +28,19 @@ internal fun effectiveIndent(userCharacters: Int, authorEm: Float?, alignment: S
 internal fun paragraphSpacingForLine(extraPx: Int, separator: Int, start: Int, end: Int): Int =
     if (separator in start until end) extraPx else 0
 
+internal data class NativeBlockRange(val start: Int, val end: Int, val separator: Int?)
+
+internal fun nativeBlockRanges(prefixLength: Int, blockLengths: List<Int>): List<NativeBlockRange> {
+    var cursor = prefixLength.coerceAtLeast(0)
+    return blockLengths.mapIndexed { index, length ->
+        val start = cursor
+        cursor += length.coerceAtLeast(0)
+        val separator = cursor.takeIf { index < blockLengths.lastIndex }
+        if (separator != null) cursor++
+        NativeBlockRange(start, cursor, separator)
+    }
+}
+
 internal fun effectivePlainIndent(userCharacters: Int, alignment: String): Int =
     effectiveIndent(userCharacters, null, alignment, false).toInt()
 

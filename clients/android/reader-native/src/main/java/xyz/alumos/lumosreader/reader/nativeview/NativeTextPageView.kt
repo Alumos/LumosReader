@@ -238,6 +238,8 @@ class NativeTextPageView(context: Context) : View(context) {
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
             )
         }
+        val prefixLength = result.length
+        val blockLengths = ArrayList<Int>(value.blocks.size)
         value.blocks.forEachIndexed { index, block ->
             val blockStart = result.length
             block.inlines.forEach { inline ->
@@ -256,16 +258,20 @@ class NativeTextPageView(context: Context) : View(context) {
                     }
                 }
             }
+            blockLengths += result.length - blockStart
+            if (index < value.blocks.lastIndex) result.append('\n')
+        }
 
+        val ranges = nativeBlockRanges(prefixLength, blockLengths)
+        value.blocks.forEachIndexed { index, block ->
+            val range = ranges[index]
             val next = value.blocks.getOrNull(index + 1)
-            val separator = result.length
-            if (next != null) result.append('\n')
             val alignment = block.style.alignment ?: style.alignment
             val imageOnly = block.inlines.none { it is NativeInline.Text && it.value.isNotBlank() }
             applyBlockStyle(
                 result,
-                blockStart,
-                result.length,
+                range.start,
+                range.end,
                 alignment,
                 effectiveIndent(style.indentCharacters, block.style.indentEm, alignment, imageOnly),
                 absoluteLineHeightPx(
@@ -280,8 +286,8 @@ class NativeTextPageView(context: Context) : View(context) {
                 val nextTopPx = (next.marginTopEm * next.style.fontScale * paint.textSize).roundToInt()
                 val userPx = (style.paragraphSpacingDp * resources.displayMetrics.density).roundToInt()
                 val extra = effectiveParagraphSpacing(userPx, previousBottomPx, nextTopPx)
-                if (extra > 0) {
-                    result.setSpan(ParagraphSpacingSpan(extra), separator, separator + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (extra > 0 && range.separator != null) {
+                    result.setSpan(ParagraphSpacingSpan(extra), range.separator, range.separator + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
         }

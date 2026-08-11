@@ -1,6 +1,7 @@
 package xyz.alumos.lumosreader.reader.nativeview
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeRichTextTest {
@@ -57,5 +58,19 @@ class NativeRichTextTest {
         )
         assertEquals(.8f, maxTextFontScale(smallText), .001f)
         assertEquals(2f, maxTextFontScale(NativeBlock(listOf(NativeInline.Image("page.jpg")), smallText.style)), .001f)
+    }
+
+    @Test fun keepsParagraphRangesIsolatedAfterTheWholeChapterIsBuilt() {
+        val ranges = nativeBlockRanges(prefixLength = 2, blockLengths = listOf(3, 4, 2))
+
+        assertEquals(
+            listOf(
+                NativeBlockRange(start = 2, end = 6, separator = 5),
+                NativeBlockRange(start = 6, end = 11, separator = 10),
+                NativeBlockRange(start = 11, end = 13, separator = null),
+            ),
+            ranges,
+        )
+        assertTrue(ranges.zipWithNext().all { (current, next) -> current.end <= next.start })
     }
 }
