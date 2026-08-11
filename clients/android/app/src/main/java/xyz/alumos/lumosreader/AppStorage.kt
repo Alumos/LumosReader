@@ -211,6 +211,13 @@ internal fun availablePublicName(
     return if (!occupied(conflict)) conflict else publicCacheName(bookId, format, version)
 }
 
+// ponytail: one process-wide lock; use per-name reservations only if public-cache throughput matters.
+private val PUBLIC_CACHE_LOCK = Any()
+
+internal fun <T> withPublicCacheLock(block: () -> T): T = synchronized(PUBLIC_CACHE_LOCK, block)
+
+internal fun resolvedPublicDeleteSucceeded(existsAfterDelete: Boolean?): Boolean = existsAfterDelete == false
+
 private const val BOOK_CACHE_RELATIVE_PATH = "Download/LumosReader/BooksCache/"
 private val BOOK_CACHE_LEGACY_DIRECTORY by lazy {
     File(
@@ -261,18 +268,21 @@ class ReaderCache(private val context: Context) {
         }
     }
 
-    fun isPublicCached(book: Book): Boolean =
+    fun isPublicCached(book: Book): Boolean = withPublicCacheLock {
         (Build.VERSION.SDK_INT >= 29 && resolvePublicMediaUri(book, true) != null) ||
             resolvePublicLegacyFile(book, true) != null
+    }
 
     fun publishDownloadedBook(book: Book, source: File): Boolean {
         require(source.isFile)
         val expected = book.size.toLong()
         require(expected <= 0L || source.length() == expected) { "downloaded book size mismatch" }
-        return if (Build.VERSION.SDK_INT >= 29) publishMediaStore(book, source) else publishLegacy(book, source)
+        return withPublicCacheLock {
+            if (Build.VERSION.SDK_INT >= 29) publishMediaStore(book, source) else publishLegacy(book, source)
+        }
     }
 
-    fun deletePublicCache(book: Book): Boolean {
+    fun deletePublicCache(book: Book): Boolean = withPublicCacheLock {
         val media = if (Build.VERSION.SDK_INT >= 29) resolvePublicMediaUri(book, false) else null
         val legacy = if (media == null) resolvePublicLegacyFile(book, false) else null
         val privateFile = file(book.id, book.format, book.modified)
@@ -280,34 +290,45 @@ class ReaderCache(private val context: Context) {
         File(privateFile.parentFile, "${privateFile.name}.part").takeIf(File::exists)?.let {
             deleted = it.delete() || deleted
         }
-        media?.let { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
+        media?.let { runCatching { context.contentResolver.delete(it, null, null) } }
         if (Build.VERSION.SDK_INT >= 29) {
             val oldName = publicCacheName(book.id, book.format, book.modified)
             publicMediaUris(oldName, book.size.toLong(), false, includePending = true)
                 .filterNot { it == media }
                 .forEach { deleted = context.contentResolver.delete(it, null, null) > 0 || deleted }
         }
-        legacy?.takeIf(File::exists)?.let { deleted = it.delete() || deleted }
+        legacy?.takeIf(File::exists)?.delete()
         publicLegacyFile(publicCacheName(book.id, book.format, book.modified)).takeIf(File::exists)?.let {
             deleted = it.delete() || deleted
         }
+        val publicExists = when {
+            media != null -> publicMediaUriExists(media)
+            legacy != null -> legacy.exists()
+            else -> null
+        }
+        if ((media != null || legacy != null) && !resolvedPublicDeleteSucceeded(publicExists)) {
+            return@withPublicCacheLock false
+        }
+        if (media != null || legacy != null) deleted = true
         forgetPublic(book)
-        return deleted
+        deleted
     }
 
-    fun restorePublicCache(book: Book): Boolean {
+    fun restorePublicCache(book: Book): Boolean = withPublicCacheLock {
         val target = file(book.id, book.format, book.modified)
         val expected = book.size.toLong()
-        if (target.isFile && (expected <= 0L || target.length() == expected)) return true
+        if (target.isFile && (expected <= 0L || target.length() == expected)) return@withPublicCacheLock true
         if (Build.VERSION.SDK_INT >= 29) {
             resolvePublicMediaUri(book, true)?.let { uri ->
                 runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()?.let { input ->
-                    return atomicCopy(input, target, expected)
+                    return@withPublicCacheLock atomicCopy(input, target, expected)
                 }
             }
         }
-        resolvePublicLegacyFile(book, true)?.inputStream()?.let { return atomicCopy(it, target, expected) }
-        return false
+        resolvePublicLegacyFile(book, true)?.inputStream()?.let {
+            return@withPublicCacheLock atomicCopy(it, target, expected)
+        }
+        false
     }
 
     private fun publishMediaStore(book: Book, source: File): Boolean {
@@ -466,6 +487,10 @@ class ReaderCache(private val context: Context) {
         } == true
     }.getOrDefault(false)
 
+    private fun publicMediaUriExists(uri: Uri): Boolean? = runCatching {
+        context.contentResolver.query(uri, arrayOf(MEDIA_ID), null, null, null)?.use { it.moveToFirst() }
+    }.getOrNull()
+
     private fun resolvePublicMediaUri(book: Book, requireComplete: Boolean): Uri? {
         val expected = book.size.toLong()
         mappedPublicUri(book)
@@ -581,10 +606,10 @@ class ReaderCache(private val context: Context) {
     }
     fun touch(file: File) { file.setLastModified(System.currentTimeMillis()) }
     fun clear(): Boolean = context.cacheDir.listFiles()?.map { it.deleteRecursively() }?.all { it } != false
-    fun clearAll(): Boolean {
+    fun clearAll(): Boolean = withPublicCacheLock {
         val privateCleared = clear()
         val publicCleared = clearPublic()
-        return privateCleared && publicCleared
+        privateCleared && publicCleared
     }
 
     private fun publicSizeBytes(): Long {

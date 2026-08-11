@@ -2,6 +2,9 @@ package xyz.alumos.lumosreader
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class CacheModelTest {
     @Test fun publicCacheNameUsesSafeBookIdAndFormat() {
@@ -44,5 +47,40 @@ class CacheModelTest {
             "同名-ab12cd34.epub",
             availablePublicName("同名.epub", "ab12cd34ef56", "epub", "v1") { it == "同名.epub" },
         )
+    }
+
+    @Test fun publicCacheLockSerializesDifferentCallers() {
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondAttempting = CountDownLatch(1)
+        val secondEntered = CountDownLatch(1)
+        val first = thread {
+            withPublicCacheLock {
+                firstEntered.countDown()
+                releaseFirst.await()
+            }
+        }
+        assertEquals(true, firstEntered.await(1, TimeUnit.SECONDS))
+        val second = thread {
+            secondAttempting.countDown()
+            withPublicCacheLock { secondEntered.countDown() }
+        }
+        try {
+            assertEquals(true, secondAttempting.await(1, TimeUnit.SECONDS))
+            assertEquals(false, secondEntered.await(100, TimeUnit.MILLISECONDS))
+        } finally {
+            releaseFirst.countDown()
+            first.join(1_000)
+            second.join(1_000)
+        }
+        assertEquals(false, first.isAlive)
+        assertEquals(false, second.isAlive)
+        assertEquals(0L, secondEntered.count)
+    }
+
+    @Test fun resolvedPublicDeleteRequiresVerifiedAbsence() {
+        assertEquals(true, resolvedPublicDeleteSucceeded(false))
+        assertEquals(false, resolvedPublicDeleteSucceeded(true))
+        assertEquals(false, resolvedPublicDeleteSucceeded(null))
     }
 }
