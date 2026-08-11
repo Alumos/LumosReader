@@ -41,6 +41,52 @@ internal fun nativeBlockRanges(prefixLength: Int, blockLengths: List<Int>): List
     }
 }
 
+internal data class NativeLayoutSlice(val start: Int, val end: Int, val justified: Boolean)
+
+internal fun nativeLayoutSlices(
+    textLength: Int,
+    blockRanges: List<NativeBlockRange>,
+    justifiedBlocks: List<Boolean>,
+    defaultJustified: Boolean,
+): List<NativeLayoutSlice> {
+    if (textLength <= 0) return emptyList()
+    require(blockRanges.size == justifiedBlocks.size)
+    if (blockRanges.isEmpty()) return listOf(NativeLayoutSlice(0, textLength, defaultJustified))
+
+    val result = mutableListOf<NativeLayoutSlice>()
+    blockRanges.forEachIndexed { index, range ->
+        val start = if (index == 0) 0 else range.start
+        val end = if (index == blockRanges.lastIndex) textLength else range.end
+        val justified = justifiedBlocks[index]
+        val previous = result.lastOrNull()
+        if (previous != null && previous.end == start && previous.justified == justified) {
+            result[result.lastIndex] = previous.copy(end = end)
+        } else {
+            result += NativeLayoutSlice(start, end, justified)
+        }
+    }
+    return result
+}
+
+internal fun nativeVisibleLineCount(lineCount: Int, endsWithNewline: Boolean): Int =
+    (lineCount - if (endsWithNewline) 1 else 0).coerceAtLeast(0)
+
+internal fun nativePageStarts(lineTops: List<Int>, lineBottoms: List<Int>, pageHeight: Int): List<Int> {
+    require(lineTops.size == lineBottoms.size)
+    if (lineTops.isEmpty()) return listOf(0)
+    val pages = mutableListOf(lineTops.first())
+    var line = 0
+    while (line < lineTops.size) {
+        val pageTop = lineTops[line]
+        var next = line + 1
+        while (next < lineTops.size && lineBottoms[next] <= pageTop + pageHeight.coerceAtLeast(1)) next++
+        if (next >= lineTops.size) break
+        pages += lineTops[next]
+        line = next
+    }
+    return pages
+}
+
 internal fun effectivePlainIndent(userCharacters: Int, alignment: String): Int =
     effectiveIndent(userCharacters, null, alignment, false).toInt()
 

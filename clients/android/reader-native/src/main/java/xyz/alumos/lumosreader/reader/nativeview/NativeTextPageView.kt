@@ -46,12 +46,16 @@ class NativeTextPageView(context: Context) : View(context) {
         val textColor: Int,
     )
 
+    private data class RenderedChapter(val text: CharSequence, val slices: List<NativeLayoutSlice>)
+    private data class PositionedLayout(val value: StaticLayout, val top: Int, val lineCount: Int)
+
     private val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private var content = ""
     private var chapterTitle = ""
     private var richText: NativeRichText? = null
     private var richImages: Map<String, android.graphics.Bitmap> = emptyMap()
-    private var layout: StaticLayout? = null
+    private var layouts: List<PositionedLayout> = emptyList()
+    private var contentHeight = 0
     private var starts = intArrayOf(0)
     private var contentLeft = 0
     private var contentRight = 0
@@ -187,29 +191,39 @@ class NativeTextPageView(context: Context) : View(context) {
         val contentWidth = (width - contentLeft - contentRight).coerceAtLeast(1)
         val baseLineHeightPx = paint.fontMetricsInt.let { (it.descent - it.ascent).coerceAtLeast(1) }
         val rich = richText
-        val rendered: CharSequence = rich?.let { buildRichText(it, contentWidth, baseLineHeightPx) }
-            ?: buildPlainText(renderedText, baseLineHeightPx)
-        val builder = StaticLayout.Builder.obtain(rendered, 0, rendered.length, paint, contentWidth)
-            .setAlignment(layoutAlignment(style.alignment))
-            .setLineSpacing(0f, 1f)
-            .setIncludePad(false)
-        applyJustification(builder, style.alignment == "justify" || richText?.blocks?.any { it.style.alignment == "justify" } == true)
-        layout = builder.build()
+        val rendered = rich?.let { buildRichText(it, contentWidth, baseLineHeightPx) } ?: run {
+            val text = buildPlainText(renderedText, baseLineHeightPx)
+            RenderedChapter(text, listOf(NativeLayoutSlice(0, text.length, style.alignment == "justify")))
+        }
+        // StaticLayout justification is global and ignores paragraph AlignmentSpan values.
+        var layoutTop = 0
+        layouts = rendered.slices.mapNotNull { slice ->
+            val text = rendered.text.subSequence(slice.start, slice.end)
+            if (text.isEmpty()) return@mapNotNull null
+            val builder = StaticLayout.Builder.obtain(text, 0, text.length, paint, contentWidth)
+                .setAlignment(layoutAlignment(style.alignment))
+                .setLineSpacing(0f, 1f)
+                .setIncludePad(false)
+            applyJustification(builder, slice.justified)
+            val value = builder.build()
+            val lineCount = nativeVisibleLineCount(value.lineCount, text.last() == '\n')
+            PositionedLayout(value, layoutTop, lineCount).also {
+                layoutTop += value.getLineTop(lineCount)
+            }
+        }
+        contentHeight = layoutTop
         val top = (style.topPaddingDp * density).roundToInt().coerceAtLeast(0)
         val bottom = (style.bottomPaddingDp * density).roundToInt().coerceAtLeast(0)
         val pageHeight = (height - top - bottom).coerceAtLeast(1)
-        val current = requireNotNull(layout)
-        val pages = mutableListOf(0)
-        var line = 0
-        while (line < current.lineCount) {
-            val pageTop = current.getLineTop(line)
-            var next = line + 1
-            while (next < current.lineCount && current.getLineBottom(next) <= pageTop + pageHeight) next++
-            if (next >= current.lineCount) break
-            pages += next
-            line = next
+        val lineTops = mutableListOf<Int>()
+        val lineBottoms = mutableListOf<Int>()
+        layouts.forEach { positioned ->
+            repeat(positioned.lineCount) { line ->
+                lineTops += positioned.top + positioned.value.getLineTop(line)
+                lineBottoms += positioned.top + positioned.value.getLineBottom(line)
+            }
         }
-        starts = pages.toIntArray()
+        starts = nativePageStarts(lineTops, lineBottoms, pageHeight).toIntArray()
         page = ((starts.size - 1) * fraction).toInt().coerceIn(starts.indices)
         invalidate()
         onPageChanged?.invoke(page, pageCount)
@@ -224,7 +238,7 @@ class NativeTextPageView(context: Context) : View(context) {
         else -> Layout.Alignment.ALIGN_NORMAL
     }
 
-    private fun buildRichText(value: NativeRichText, contentWidth: Int, baseLineHeightPx: Int): SpannableStringBuilder {
+    private fun buildRichText(value: NativeRichText, contentWidth: Int, baseLineHeightPx: Int): RenderedChapter {
         val result = SpannableStringBuilder()
         val showTitle = chapterTitle.isNotBlank() && !value.plainText.trimStart().startsWith(chapterTitle)
         if (showTitle) {
@@ -291,7 +305,15 @@ class NativeTextPageView(context: Context) : View(context) {
                 }
             }
         }
-        return result
+        return RenderedChapter(
+            result,
+            nativeLayoutSlices(
+                textLength = result.length,
+                blockRanges = ranges,
+                justifiedBlocks = value.blocks.map { (it.style.alignment ?: style.alignment) == "justify" },
+                defaultJustified = style.alignment == "justify",
+            ),
+        )
     }
 
     private fun applyInlineStyle(result: SpannableStringBuilder, start: Int, end: Int, value: NativeTextStyle) {
@@ -454,10 +476,10 @@ class NativeTextPageView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val current = layout ?: return
+        if (layouts.isEmpty()) return
         val density = resources.displayMetrics.density
-        val pageTop = current.getLineTop(starts[page]).toFloat()
-        val pageBottom = starts.getOrNull(page + 1)?.let(current::getLineTop)?.toFloat() ?: current.height.toFloat()
+        val pageTop = starts[page].toFloat()
+        val pageBottom = starts.getOrNull(page + 1)?.toFloat() ?: contentHeight.toFloat()
         canvas.save()
         val top = (style.topPaddingDp * density).roundToInt().toFloat()
         val bottom = (style.bottomPaddingDp * density).roundToInt().toFloat()
@@ -465,8 +487,17 @@ class NativeTextPageView(context: Context) : View(context) {
         // exact viewport. This keeps the two horizontal margins truly symmetric.
         canvas.clipRect(contentLeft.toFloat(), top, (width - contentRight).toFloat(), height - bottom)
         canvas.translate(contentLeft.toFloat(), top - pageTop)
-        canvas.clipRect(0f, pageTop, current.width.toFloat(), pageBottom)
-        current.draw(canvas)
+        canvas.clipRect(0f, pageTop, (width - contentLeft - contentRight).coerceAtLeast(1).toFloat(), pageBottom)
+        layouts.forEach { positioned ->
+            val layoutBottom = positioned.top + positioned.value.getLineTop(positioned.lineCount)
+            if (positioned.top < pageBottom && layoutBottom > pageTop) {
+                canvas.save()
+                canvas.translate(0f, positioned.top.toFloat())
+                canvas.clipRect(0f, 0f, positioned.value.width.toFloat(), (layoutBottom - positioned.top).toFloat())
+                positioned.value.draw(canvas)
+                canvas.restore()
+            }
+        }
         canvas.restore()
     }
 

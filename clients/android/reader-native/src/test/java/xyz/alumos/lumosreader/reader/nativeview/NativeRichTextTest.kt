@@ -73,4 +73,38 @@ class NativeRichTextTest {
         )
         assertTrue(ranges.zipWithNext().all { (current, next) -> current.end <= next.start })
     }
+
+    @Test fun isolatesJustificationFromExplicitAuthorAlignment() {
+        val ranges = nativeBlockRanges(prefixLength = 2, blockLengths = listOf(3, 4, 2, 5))
+
+        assertEquals(
+            listOf(
+                NativeLayoutSlice(start = 0, end = 6, justified = true),
+                NativeLayoutSlice(start = 6, end = 14, justified = false),
+                NativeLayoutSlice(start = 14, end = 19, justified = true),
+            ),
+            nativeLayoutSlices(
+                textLength = 19,
+                blockRanges = ranges,
+                justifiedBlocks = listOf(true, false, false, true),
+                defaultJustified = false,
+            ),
+        )
+    }
+
+    @Test fun dropsOnlyTheSyntheticLineAddedAfterASlicedNewline() {
+        assertEquals(2, nativeVisibleLineCount(lineCount = 3, endsWithNewline = true))
+        assertEquals(3, nativeVisibleLineCount(lineCount = 3, endsWithNewline = false))
+    }
+
+    @Test fun paginatesStackedLayoutsAtLineBoundaries() {
+        assertEquals(
+            listOf(0, 60, 120),
+            nativePageStarts(
+                lineTops = listOf(0, 30, 60, 90, 120),
+                lineBottoms = listOf(30, 60, 90, 120, 150),
+                pageHeight = 80,
+            ),
+        )
+    }
 }
