@@ -54,8 +54,11 @@ internal fun nativeLayoutSlices(
     if (blockRanges.isEmpty()) return listOf(NativeLayoutSlice(0, textLength, defaultJustified))
 
     val result = mutableListOf<NativeLayoutSlice>()
+    blockRanges.first().start.takeIf { it > 0 }?.let {
+        result += NativeLayoutSlice(0, it, defaultJustified)
+    }
     blockRanges.forEachIndexed { index, range ->
-        val start = if (index == 0) 0 else range.start
+        val start = range.start
         val end = if (index == blockRanges.lastIndex) textLength else range.end
         val justified = justifiedBlocks[index]
         val previous = result.lastOrNull()

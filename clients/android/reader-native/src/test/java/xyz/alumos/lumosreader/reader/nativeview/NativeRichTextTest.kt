@@ -79,7 +79,8 @@ class NativeRichTextTest {
 
         assertEquals(
             listOf(
-                NativeLayoutSlice(start = 0, end = 6, justified = true),
+                NativeLayoutSlice(start = 0, end = 2, justified = false),
+                NativeLayoutSlice(start = 2, end = 6, justified = true),
                 NativeLayoutSlice(start = 6, end = 14, justified = false),
                 NativeLayoutSlice(start = 14, end = 19, justified = true),
             ),
