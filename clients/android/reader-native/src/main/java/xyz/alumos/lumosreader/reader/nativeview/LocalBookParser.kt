@@ -522,9 +522,13 @@ object LocalBookParser {
         flush()
         val (marginTop, marginBottom) = parseBlockMargins(declarations, blockStyle.fontScale)
         if (blocks.isNotEmpty()) {
-            blocks[0] = blocks[0].copy(marginTopEm = maxOf(blocks[0].marginTopEm, marginTop))
+            val first = blocks[0]
+            val normalizedTop = marginTop * blockStyle.fontScale / first.style.fontScale
+            blocks[0] = first.copy(marginTopEm = maxOf(first.marginTopEm, normalizedTop))
             val last = blocks.lastIndex
-            blocks[last] = blocks[last].copy(marginBottomEm = maxOf(blocks[last].marginBottomEm, marginBottom))
+            val lastBlock = blocks[last]
+            val normalizedBottom = marginBottom * blockStyle.fontScale / lastBlock.style.fontScale
+            blocks[last] = lastBlock.copy(marginBottomEm = maxOf(lastBlock.marginBottomEm, normalizedBottom))
         }
         return blocks
     }

@@ -1,6 +1,7 @@
 package xyz.alumos.lumosreader
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -41,11 +42,38 @@ class CacheModelTest {
         )
     }
 
+    @Test fun sourceCacheNameAcceptsEverySupportedSourceExtensionWithoutRenamingPrivateCaches() {
+        assertEquals("book.mobi", sourceCacheName("book.mobi", "abc123", "mobi", "v1"))
+        assertEquals("book.azw3", sourceCacheName("book.azw3", "abc123", "azw3", "v1"))
+        assertEquals("comic.cbz", sourceCacheName("comic.cbz", "abc123", "cbz", "v1"))
+        assertEquals("comic.zip", sourceCacheName("comic.zip", "abc123", "cbz", "v1"))
+        assertEquals("bin", publicCacheName("abc123", "mobi", "v1").substringAfterLast('.'))
+        assertEquals("bin", publicCacheName("abc123", "azw3", "v1").substringAfterLast('.'))
+    }
+
     @Test fun conflictingCacheNameAddsShortBookIdBeforeExtension() {
         assertEquals("同名-ab12cd34.epub", conflictingCacheName("同名.epub", "ab12cd34ef56"))
         assertEquals(
             "同名-ab12cd34.epub",
             availablePublicName("同名.epub", "ab12cd34ef56", "epub", "v1") { it == "同名.epub" },
+        )
+    }
+
+    @Test fun availablePublicNameFailsAfterCheckingEveryStableCandidate() {
+        val checked = mutableListOf<String>()
+        assertThrows(IllegalStateException::class.java) {
+            availablePublicName("same.epub", "ab12cd34ef56", "epub", "v1") { name ->
+                checked += name
+                true
+            }
+        }
+        assertEquals(
+            listOf(
+                "same.epub",
+                "same-ab12cd34.epub",
+                publicCacheName("ab12cd34ef56", "epub", "v1"),
+            ),
+            checked,
         )
     }
 
@@ -78,9 +106,18 @@ class CacheModelTest {
         assertEquals(0L, secondEntered.count)
     }
 
-    @Test fun resolvedPublicDeleteRequiresVerifiedAbsence() {
-        assertEquals(true, resolvedPublicDeleteSucceeded(false))
-        assertEquals(false, resolvedPublicDeleteSucceeded(true))
-        assertEquals(false, resolvedPublicDeleteSucceeded(null))
+    @Test fun resolvedPublicDeleteFailsUnlessAbsenceIsVerified() {
+        requireResolvedPublicDeleted(false)
+        assertThrows(IllegalStateException::class.java) { requireResolvedPublicDeleted(true) }
+        assertThrows(IllegalStateException::class.java) { requireResolvedPublicDeleted(null) }
+    }
+
+    @Test fun clearPublicRemovesOwnershipMappingsOnlyAfterCompleteSuccess() {
+        val keys = setOf("public_cache_name:book", "public_cache_uri:book", "font_directory_uri")
+        assertEquals(emptySet<String>(), publicMappingKeysToRemove(false, keys))
+        assertEquals(
+            setOf("public_cache_name:book", "public_cache_uri:book"),
+            publicMappingKeysToRemove(true, keys),
+        )
     }
 }

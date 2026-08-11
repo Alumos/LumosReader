@@ -116,6 +116,25 @@ class LocalBookParserTest {
         file.delete()
     }
 
+    @Test fun normalizesNestedBlockMarginsToTheChildFontScale() {
+        val file = File.createTempFile("lumos-nested-margin-", ".epub")
+        ZipOutputStream(file.outputStream()).use { zip ->
+            fun entry(name: String, content: String) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray())
+                zip.closeEntry()
+            }
+            entry("META-INF/container.xml", """<container><rootfiles><rootfile full-path="OPS/package.opf"/></rootfiles></container>""")
+            entry("OPS/package.opf", """<package><manifest><item id="chapter" href="chapter.xhtml"/></manifest><spine><itemref idref="chapter"/></spine></package>""")
+            entry("OPS/chapter.xhtml", """<html><body><div style="margin: 1em 0"><h1>Title</h1></div></body></html>""")
+        }
+        val title = requireNotNull(LocalBookParser.parse(file, "epub").chapterAt(0).richText).blocks.single()
+        assertEquals(1.5f, title.style.fontScale, .001f)
+        assertEquals(2f / 3f, title.marginTopEm, .001f)
+        assertEquals(2f / 3f, title.marginBottomEm, .001f)
+        file.delete()
+    }
+
     @Test fun usesEpub2NcxChapterTitlesInsteadOfFileNumbers() {
         val file = File.createTempFile("lumos-ncx-", ".epub")
         ZipOutputStream(file.outputStream()).use { zip ->

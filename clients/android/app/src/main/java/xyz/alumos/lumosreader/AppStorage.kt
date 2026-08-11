@@ -183,12 +183,17 @@ fun publicCacheName(bookId: String, format: String, version: String = ""): Strin
 private val INVALID_BOOK_CACHE_NAME = Regex("[\\u0000-\\u001f<>:\"/\\\\|?*]")
 
 internal fun sourceCacheName(fileName: String, bookId: String, format: String, version: String = ""): String {
-    val extension = safeCacheFormat(format)
     val base = Normalizer.normalize(
         fileName.replace('\\', '/').substringAfterLast('/').trim(),
         Normalizer.Form.NFC,
     ).replace(INVALID_BOOK_CACHE_NAME, "_").trim(' ', '.')
-    return base.takeIf { it.isNotEmpty() && it.substringAfterLast('.', "").equals(extension, true) }
+    val extension = base.substringAfterLast('.', "")
+    val sourceExtensionMatches = when (format.lowercase(Locale.ROOT)) {
+        "mobi", "azw3" -> extension.equals(format, true)
+        "cbz" -> extension.equals("cbz", true) || extension.equals("zip", true)
+        else -> extension.equals(safeCacheFormat(format), true)
+    }
+    return base.takeIf { it.isNotEmpty() && sourceExtensionMatches }
         ?: publicCacheName(bookId, format, version)
 }
 
@@ -208,7 +213,10 @@ internal fun availablePublicName(
     val source = sourceCacheName(fileName, bookId, format, version)
     if (!occupied(source)) return source
     val conflict = conflictingCacheName(source, bookId)
-    return if (!occupied(conflict)) conflict else publicCacheName(bookId, format, version)
+    if (!occupied(conflict)) return conflict
+    val fallback = publicCacheName(bookId, format, version)
+    check(!occupied(fallback)) { "no available public cache name" }
+    return fallback
 }
 
 // ponytail: one process-wide lock; use per-name reservations only if public-cache throughput matters.
@@ -216,7 +224,14 @@ private val PUBLIC_CACHE_LOCK = Any()
 
 internal fun <T> withPublicCacheLock(block: () -> T): T = synchronized(PUBLIC_CACHE_LOCK, block)
 
-internal fun resolvedPublicDeleteSucceeded(existsAfterDelete: Boolean?): Boolean = existsAfterDelete == false
+internal fun requireResolvedPublicDeleted(existsAfterDelete: Boolean?) {
+    check(existsAfterDelete == false) { "cannot verify public cache deletion" }
+}
+
+internal fun publicMappingKeysToRemove(clearSucceeded: Boolean, keys: Set<String>): Set<String> =
+    if (!clearSucceeded) emptySet() else keys.filterTo(linkedSetOf()) {
+        it.startsWith("public_cache_name:") || it.startsWith("public_cache_uri:")
+    }
 
 private const val BOOK_CACHE_RELATIVE_PATH = "Download/LumosReader/BooksCache/"
 private val BOOK_CACHE_LEGACY_DIRECTORY by lazy {
@@ -306,10 +321,10 @@ class ReaderCache(private val context: Context) {
             legacy != null -> legacy.exists()
             else -> null
         }
-        if ((media != null || legacy != null) && !resolvedPublicDeleteSucceeded(publicExists)) {
-            return@withPublicCacheLock false
+        if (media != null || legacy != null) {
+            requireResolvedPublicDeleted(publicExists)
+            deleted = true
         }
-        if (media != null || legacy != null) deleted = true
         forgetPublic(book)
         deleted
     }
@@ -642,17 +657,16 @@ class ReaderCache(private val context: Context) {
                     arrayOf(BOOK_CACHE_RELATIVE_PATH),
                     null,
                 )?.use { cursor ->
-                    buildList {
+                    buildList<Uri> {
                         while (cursor.moveToNext()) add(ContentUris.withAppendedId(DOWNLOADS_URI, cursor.getLong(0)))
                     }
-                }.orEmpty()
+                } ?: error("cannot query public cache")
             }.getOrElse { success = false; emptyList() }
             uris.forEach { if (context.contentResolver.delete(it, null, null) <= 0) success = false }
         }
         if (!BOOK_CACHE_LEGACY_DIRECTORY.deleteRecursively()) success = false
         val editor = prefs.edit()
-        prefs.all.keys
-            .filter { it.startsWith("public_cache_name:") || it.startsWith("public_cache_uri:") }
+        publicMappingKeysToRemove(success, prefs.all.keys)
             .forEach(editor::remove)
         editor.apply()
         return success
