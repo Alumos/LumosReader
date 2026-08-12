@@ -430,6 +430,7 @@ object LocalBookParser {
     }
 
     private val blockTags = setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "blockquote", "li", "pre")
+    private val titleTags = setOf("h1", "h2", "h3", "h4", "h5", "h6")
 
     private fun parseRichChapter(html: String, href: String, entries: Map<String, RemoteZip.Entry>, styleLoader: ((String) -> String)?): NativeRichText? = runCatching {
         val document = secureDocuments().newDocumentBuilder().apply {
@@ -505,6 +506,7 @@ object LocalBookParser {
                 blocks += NativeBlock(
                     inline.toList(),
                     blockStyle,
+                    isTitle = elementName(element) in titleTags,
                 )
             }
             inline.clear()

@@ -249,8 +249,20 @@ private fun bookMime(format: String) = when (format.lowercase(Locale.ROOT)) {
     else -> "application/octet-stream"
 }
 
+internal fun clearAllCacheLayers(
+    clearPrivate: () -> Boolean,
+    clearPublic: () -> Boolean,
+    clearUpdates: () -> Boolean,
+): Boolean {
+    val privateCleared = clearPrivate()
+    val publicCleared = clearPublic()
+    val updatesCleared = clearUpdates()
+    return privateCleared && publicCleared && updatesCleared
+}
+
 class ReaderCache(private val context: Context) {
     private val prefs = context.getSharedPreferences("lumos_reader", Context.MODE_PRIVATE)
+    private val updateStorage = UpdateStorage(context)
     private val rangeLocks = ConcurrentHashMap<String, Any>()
     val directory = File(context.cacheDir, "reader").apply { mkdirs() }
     var limitBytes: Long
@@ -258,7 +270,7 @@ class ReaderCache(private val context: Context) {
         set(value) { prefs.edit().putLong("cache_limit", value).apply(); trim() }
 
     fun sizeBytes(): Long = context.cacheDir.walkTopDown().filter(File::isFile).sumOf(File::length)
-    fun totalSizeBytes(): Long = sizeBytes() + publicSizeBytes()
+    fun totalSizeBytes(): Long = sizeBytes() + publicSizeBytes() + updateStorage.sizeBytes()
     private fun managedSizeBytes(): Long = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
     fun file(bookId: String, extension: String, version: String = ""): File = File(directory, publicCacheName(bookId, extension, version))
 
@@ -622,9 +634,7 @@ class ReaderCache(private val context: Context) {
     fun touch(file: File) { file.setLastModified(System.currentTimeMillis()) }
     fun clear(): Boolean = context.cacheDir.listFiles()?.map { it.deleteRecursively() }?.all { it } != false
     fun clearAll(): Boolean = withPublicCacheLock {
-        val privateCleared = clear()
-        val publicCleared = clearPublic()
-        privateCleared && publicCleared
+        clearAllCacheLayers(::clear, ::clearPublic, updateStorage::clear)
     }
 
     private fun publicSizeBytes(): Long {

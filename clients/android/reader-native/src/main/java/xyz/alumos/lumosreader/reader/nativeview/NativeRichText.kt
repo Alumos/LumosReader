@@ -113,6 +113,7 @@ data class NativeBlock(
     val style: NativeTextStyle = NativeTextStyle(),
     val marginTopEm: Float = 0f,
     val marginBottomEm: Float = 0f,
+    val isTitle: Boolean = false,
 )
 
 internal fun maxTextFontScale(block: NativeBlock): Float =

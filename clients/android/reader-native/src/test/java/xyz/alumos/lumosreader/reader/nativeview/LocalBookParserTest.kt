@@ -103,6 +103,8 @@ class LocalBookParserTest {
             block.inlines.filterIsInstance<NativeInline.Text>().any { it.value.contains("正常行高") }
         }
         val title = rich.blocks.first { it.style.alignment == "center" }
+        assertTrue(title.isTitle)
+        assertTrue(prose.isTitle.not())
         assertEquals(4f, prose.style.indentEm!!, .001f)
         assertEquals(1.3f, prose.style.lineHeight!!, .001f)
         assertEquals(0f, noIndent.style.indentEm!!, .001f)

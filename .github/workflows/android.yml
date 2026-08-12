@@ -48,11 +48,9 @@ jobs:
           workspaces: clients/android/rust
       - run: cargo install cargo-ndk --locked
 
-      - name: Build Rust core
+      - name: Test Rust core
         working-directory: clients/android/rust
-        run: |
-          cargo test
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../core/src/main/jniLibs build --release --lib
+        run: cargo test
 
       - uses: gradle/actions/setup-gradle@v6
 

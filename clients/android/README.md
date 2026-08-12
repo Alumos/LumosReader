@@ -18,13 +18,16 @@
 需要 JDK 21、Android SDK 36、NDK 28、稳定版 Rust 与 `cargo-ndk`：
 
 ```bash
-cd clients/android/rust
 rustup target add aarch64-linux-android armv7-linux-androideabi
 cargo install cargo-ndk --locked
-cargo ndk -t arm64-v8a -t armeabi-v7a -o ../core/src/main/jniLibs build --release --lib
-cd ..
-gradle lint test assembleRelease
+cd clients/android
+./gradlew lint test assembleRelease
 ```
+
+Gradle 的 `:core:buildRustCore` 会在 Android 构建前自动调用 `cargo ndk`，为
+`arm64-v8a` 和 `armeabi-v7a` 生成并打包 `liblumos_core.so`；不需要手动复制
+`core/src/main/jniLibs`。首次使用前仍需安装这两个 Rust Android target、Android
+SDK/NDK 28.2 和 `cargo-ndk`。
 
 GitHub Actions 会生成独立的 `arm64-v8a` 与 `armeabi-v7a` APK。统一的 `v*` 标签在配置四个签名 Secret 后发布签名 APK。
 

@@ -2,12 +2,26 @@ package xyz.alumos.lumosreader
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class CacheModelTest {
+    @Test fun clearsEveryCacheLayerEvenWhenAnEarlierLayerFails() {
+        var updatesCleared = 0
+
+        val result = clearAllCacheLayers(
+            clearPrivate = { false },
+            clearPublic = { true },
+            clearUpdates = { updatesCleared++; true },
+        )
+
+        assertFalse(result)
+        assertEquals(1, updatesCleared)
+    }
+
     @Test fun publicCacheNameUsesSafeBookIdAndFormat() {
         assertEquals("epub", publicCacheName("book/123", "EPUB").substringAfterLast('.'))
     }

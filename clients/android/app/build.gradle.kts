@@ -64,11 +64,19 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":reader-native"))
     implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.core:core-ktx:1.17.0")
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     testImplementation("junit:junit:4.13.2")
+}
+
+// Wire the application lifecycle directly to the Rust task as well as the
+// core library lifecycle. This remains correct if AGP changes project
+// dependency task inference in a future version.
+tasks.matching { it.name == "preBuild" || it.name.endsWith("PreBuild") }.configureEach {
+    dependsOn(":core:buildRustCore")
 }
 
 kotlin {

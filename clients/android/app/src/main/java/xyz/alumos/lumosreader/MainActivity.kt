@@ -1,6 +1,7 @@
 package xyz.alumos.lumosreader
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.graphics.Bitmap
@@ -10,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -73,13 +75,13 @@ import uniffi.lumos_core.ShelvesState
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import org.json.JSONObject
 
 private enum class AppPage { CONNECTION, LOGIN, LIBRARY, SETTINGS, STATS, FONTS, CACHE, SHELVES, ABOUT }
 
 class MainActivity : ComponentActivity() {
     private val readerCache by lazy { ReaderCache(this) }
     private val fontStorage by lazy { FontStorage(this) }
+    private val updateStorage by lazy { UpdateStorage(this) }
     private val warmupHandler = Handler(Looper.getMainLooper())
     private var indexWarmup: Runnable? = null
     private val prefs by lazy { getSharedPreferences("lumos_connection", MODE_PRIVATE) }
@@ -106,9 +108,13 @@ class MainActivity : ComponentActivity() {
     private var einkEnabled by mutableStateOf(false)
     private var autoScanStarted = false
     private var pendingCacheAction: (() -> Unit)? = null
+    private var pendingStorageDeniedMessage = "未授予存储权限，无法缓存到 Download/LumosReader"
+    private var pendingInstallUri: Uri? = null
+    private var updateDownloadProgress by mutableIntStateOf(-1)
+    private var updateDownloading by mutableStateOf(false)
     private val cachePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val action = pendingCacheAction.also { pendingCacheAction = null }
-        if (granted) action?.invoke() else banner = "未授予存储权限，无法缓存到 Download/LumosReader"
+        if (granted) action?.invoke() else banner = pendingStorageDeniedMessage
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,6 +135,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        pendingInstallUri?.takeIf { canInstallPackages() }?.let { uri ->
+            pendingInstallUri = null
+            launchInstaller(uri)
+        }
         if (page == AppPage.LIBRARY && LumosSession.client != null && books.isNotEmpty()) loadBooks(false)
     }
 
@@ -308,7 +318,7 @@ class MainActivity : ComponentActivity() {
                         actionItem = null
                         if (series == null) {
                             if (book.id in cachedBookIds) deleteCachedBook(book)
-                            else withCachePermission { cacheBooksSequentially(listOf(book)) }
+                            else withCachePermission(action = { cacheBooksSequentially(listOf(book)) })
                         }
                         else openVolumeCache(series.books)
                     }, enabled = !busy) {
@@ -363,7 +373,7 @@ class MainActivity : ComponentActivity() {
                     else {
                         cacheVolumes = null
                         cacheSelection = emptySet()
-                        withCachePermission { cacheBooksSequentially(selected) }
+                        withCachePermission(action = { cacheBooksSequentially(selected) })
                     }
                 }, enabled = !busy) { Text("缓存所选") }
             },
@@ -520,6 +530,7 @@ class MainActivity : ComponentActivity() {
         var checking by remember { mutableStateOf(false) }
         var updateMessage by remember { mutableStateOf("") }
         var releaseUrl by remember { mutableStateOf<String?>(null) }
+        var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
         Scaffold { padding -> Column(Modifier.fillMaxSize().padding(padding).safeDrawingPadding().padding(16.dp)) {
             Text("关于微光阅", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(14.dp))
@@ -531,18 +542,34 @@ class MainActivity : ComponentActivity() {
                 } } }
                 item { OutlinedButton({ openExternal(PROJECT_URL) }, Modifier.fillMaxWidth().height(50.dp), shape = LumosShape, border = lumosBorder(einkEnabled), colors = lumosOutlinedButtonColors(einkEnabled)) { Text("打开 GitHub 项目主页") } }
                 item { Button({
-                    checking = true; updateMessage = ""; releaseUrl = null
+                    checking = true; updateMessage = ""; releaseUrl = null; availableUpdate = null
                     checkForUpdates { result -> checking = false; result.onSuccess { info ->
                         releaseUrl = info.url
                         val current = currentVersionName()
                         updateMessage = when {
-                            isVersionNewer(info.version, current) -> "发现新版本 ${info.version}"
+                            isVersionNewer(info.version, current) -> {
+                                val abi = deviceUpdateAbi()
+                                val asset = abi?.let { selectUpdateAsset(info.assets, it) }
+                                availableUpdate = if (asset != null) info else null
+                                if (asset == null) "发现新版本 ${info.version}，未找到适配当前设备的 APK" else "发现新版本 ${info.version}"
+                            }
                             current.contains('-') -> "当前为开发版 $current；GitHub 最新正式版为 ${info.version}"
                             else -> "已是最新版本（$current）"
                         }
                     }.onFailure { updateMessage = "检查失败：${it.message ?: "无法访问 GitHub Releases"}" } }
                 }, Modifier.fillMaxWidth().height(50.dp), enabled = !checking, shape = LumosShape, border = lumosBorder(einkEnabled), colors = lumosButtonColors(einkEnabled)) { if (checking) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Text("检查更新") } }
-                if (updateMessage.isNotBlank()) item { Card(Modifier.fillMaxWidth(), border = lumosBorder(einkEnabled)) { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Text(updateMessage, Modifier.weight(1f)); releaseUrl?.takeIf { updateMessage.startsWith("发现新版本") }?.let { url -> TextButton({ openExternal(url) }) { Text("查看 Release") } } } } }
+                if (updateMessage.isNotBlank()) item { Card(Modifier.fillMaxWidth(), border = lumosBorder(einkEnabled)) { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(updateMessage, Modifier.weight(1f))
+                    val info = availableUpdate
+                    val abi = deviceUpdateAbi()
+                    val asset = if (info != null && abi != null) selectUpdateAsset(info.assets, abi) else null
+                    if (info != null && asset != null && abi != null) {
+                        if (updateDownloading) {
+                            if (updateDownloadProgress >= 0) CircularProgressIndicator({ updateDownloadProgress / 100f }, Modifier.size(38.dp))
+                            else CircularProgressIndicator(Modifier.size(38.dp))
+                        } else TextButton({ downloadUpdate(info, asset, abi) }) { Text("下载更新") }
+                    } else releaseUrl?.takeIf { updateMessage.startsWith("发现新版本") }?.let { url -> TextButton({ openExternal(url) }) { Text("查看 Release") } }
+                } } }
             }
             Spacer(Modifier.height(10.dp)); BlackBackButton("返回设置", ::showSettings)
         } }
@@ -779,10 +806,48 @@ class MainActivity : ComponentActivity() {
         try {
             val code = connection.responseCode
             require(code in 200..299) { "GitHub 返回 HTTP $code" }
-            val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-            val tag = json.getString("tag_name")
-            ReleaseInfo(requireNotNull(extractVersion(tag)) { "无法识别 Release 版本：$tag" }, json.getString("html_url"))
+            parseRelease(connection.inputStream.bufferedReader().use { it.readText() })
         } finally { connection.disconnect() }
+    }
+    private fun downloadUpdate(info: ReleaseInfo, asset: ReleaseAsset, abi: String) {
+        if (updateDownloading) return
+        val startDownload = {
+            updateDownloading = true
+            updateDownloadProgress = 0
+            LumosSession.task({ result ->
+                updateDownloading = false
+                result.onSuccess { uri ->
+                    updateDownloadProgress = 100
+                    banner = "更新包已下载，正在打开安装器"
+                    requestInstallAndLaunch(uri)
+                }.onFailure {
+                    updateDownloadProgress = -1
+                    banner = "更新下载失败：${it.message ?: "未知错误"}"
+                }
+            }) {
+                updateStorage.download(asset, info.version, abi) { percent ->
+                    if (percent >= 0) runOnUiThread { updateDownloadProgress = percent }
+                }
+            }
+        }
+        withCachePermission(startDownload, "未授予存储权限，无法保存更新包到 Download/LumosReader/Updates")
+    }
+    private fun canInstallPackages(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+    private fun requestInstallAndLaunch(uri: Uri) {
+        if (canInstallPackages()) launchInstaller(uri) else {
+            pendingInstallUri = uri
+            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
+                .onFailure { pendingInstallUri = null; banner = "无法打开安装权限设置" }
+        }
+    }
+    private fun launchInstaller(uri: Uri) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newRawUri("LumosReader update", uri)
+            })
+        }.onFailure { banner = "无法打开系统安装器：${it.message ?: "请手动打开更新包"}" }
     }
     private fun scanLibrary() { if (scanning) return; scanning = true; val known = books.map(Book::id).toSet(); LumosSession.scan { result -> result.onSuccess { LumosSession.books { refreshed -> scanning = false; refreshed.onSuccess { updated -> val added = updated.count { it.id !in known }; val removed = books.count { old -> updated.none { it.id == old.id } }; updateBookList(updated); banner = if (added + removed == 0) "扫描完成，书库已经是最新" else "扫描完成：新增 $added 本，移除 $removed 本" }.onFailure { banner = LumosSession.friendlyError(it) } } }.onFailure { scanning = false; banner = LumosSession.friendlyError(it) } } }
     private fun loadStats() { loading = true; LumosSession.stats { result -> loading = false; result.onSuccess { stats = it; page = AppPage.STATS }.onFailure { banner = LumosSession.friendlyError(it) } } }
@@ -821,11 +886,15 @@ class MainActivity : ComponentActivity() {
         cacheSelection = volumes.asSequence().filterNot { it.id in cachedBookIds }.mapTo(mutableSetOf(), Book::id)
     }
 
-    private fun withCachePermission(action: () -> Unit) {
+    private fun withCachePermission(
+        action: () -> Unit,
+        deniedMessage: String = "未授予存储权限，无法缓存到 Download/LumosReader",
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
             action()
         } else {
             pendingCacheAction = action
+            pendingStorageDeniedMessage = deniedMessage
             cachePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
@@ -932,20 +1001,9 @@ class MainActivity : ComponentActivity() {
     private fun isEInk(): Boolean = prefs.getBoolean("force_eink", false)
 }
 
-private data class ReleaseInfo(val version: String, val url: String)
 private data class FontEntry(val name: String, val remote: ServerFont?, val local: LocalFont?)
 private const val PROJECT_URL = "https://github.com/Alumos/LumosReader"
 private const val RELEASE_API = "https://api.github.com/repos/Alumos/LumosReader/releases/latest"
-private fun extractVersion(value: String): String? = Regex("(?i)(?:android-)?v?(\\d+(?:\\.\\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?)").find(value.trim())?.groupValues?.get(1)
-private fun isVersionNewer(candidate: String, current: String): Boolean {
-    fun parts(value: String) = extractVersion(value).orEmpty().substringBefore('-').substringBefore('+').split('.').map { it.toIntOrNull() ?: 0 }
-    val left = parts(candidate); val right = parts(current)
-    repeat(maxOf(left.size, right.size)) { index ->
-        val comparison = left.getOrElse(index) { 0 }.compareTo(right.getOrElse(index) { 0 })
-        if (comparison != 0) return comparison > 0
-    }
-    return false
-}
 private fun formatBytes(bytes: Long): String = when { bytes >= 1024L * 1024 * 1024 -> "%.1f GB".format(bytes / (1024.0 * 1024 * 1024)); bytes >= 1024L * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024)); else -> "%.0f KB".format(bytes / 1024.0) }
 private fun mergeFonts(remote: List<ServerFont>, local: List<LocalFont>): List<FontEntry> {
     val server = remote.distinctBy { fontKey(it.name) }

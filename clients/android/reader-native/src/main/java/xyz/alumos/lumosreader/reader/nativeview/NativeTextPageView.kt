@@ -188,7 +188,9 @@ class NativeTextPageView(context: Context) : View(context) {
         contentLeft = left
         contentRight = right
         paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, style.textSizeSp, resources.displayMetrics)
-        paint.typeface = style.textTypeface
+        // A blank selection means the platform default. Assign it explicitly
+        // so a previous custom face cannot leak into a later rebuild.
+        paint.typeface = style.textTypeface ?: Typeface.DEFAULT
         paint.color = style.textColor
         paint.letterSpacing = style.letterSpacing
         val plainIndent = effectivePlainIndent(style.indentCharacters, style.alignment)
@@ -302,6 +304,7 @@ class NativeTextPageView(context: Context) : View(context) {
                     maxTextFontScale(block),
                     effectiveLineHeight(style.lineSpacing, block.style.lineHeight),
                 ),
+                block.isTitle,
             )
 
             if (next != null) {
@@ -339,6 +342,7 @@ class NativeTextPageView(context: Context) : View(context) {
         alignment: String,
         indentEm: Float,
         lineHeightPx: Int,
+        isTitle: Boolean,
     ) {
         if (end <= start) return
         result.setSpan(AlignmentSpan.Standard(layoutAlignment(alignment)), start, end, Spanned.SPAN_PARAGRAPH)
@@ -356,6 +360,16 @@ class NativeTextPageView(context: Context) : View(context) {
             end,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
         )
+        if (isTitle) {
+            // Apply only the family. EPUB size, weight, alignment and spacing
+            // remain controlled by the existing spans.
+            result.setSpan(
+                TitleTypefaceSpan(style.titleTypeface),
+                start,
+                end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (1 shl Spanned.SPAN_PRIORITY_SHIFT),
+            )
+        }
     }
 
     private fun buildPlainText(value: String, baseLineHeightPx: Int): SpannableString = SpannableString(value).apply {
@@ -459,6 +473,15 @@ class NativeTextPageView(context: Context) : View(context) {
         private fun apply(paint: TextPaint) {
             paint.typeface = face ?: Typeface.DEFAULT_BOLD
             paint.textSize *= TITLE_FONT_SCALE
+        }
+    }
+
+    private class TitleTypefaceSpan(private val face: Typeface?) : MetricAffectingSpan() {
+        override fun updateDrawState(paint: TextPaint) = apply(paint)
+        override fun updateMeasureState(paint: TextPaint) = apply(paint)
+        private fun apply(paint: TextPaint) {
+            val existingStyle = paint.typeface?.style ?: Typeface.NORMAL
+            paint.typeface = Typeface.create(face ?: Typeface.DEFAULT, existingStyle)
         }
     }
 

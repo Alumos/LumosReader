@@ -5,7 +5,7 @@
 
 [![Build image](https://github.com/Alumos/LumosReader/actions/workflows/image.yml/badge.svg)](https://github.com/Alumos/LumosReader/actions/workflows/image.yml)
 [![Build Android](https://github.com/Alumos/LumosReader/actions/workflows/android.yml/badge.svg)](https://github.com/Alumos/LumosReader/actions/workflows/android.yml)
-[![Changelog](https://img.shields.io/badge/changelog-0.1.9--dev-7b9d7c)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-0.2.0-7b9d7c)](CHANGELOG.md)
 
 ![微光阅书库预览](docs/preview.png)
 
@@ -181,7 +181,9 @@ cd clients/android
 .\gradlew.bat --no-daemon --max-workers=1 test lint assembleDebug
 ```
 
-产物在 app/build/outputs/apk/debug/。native 库由 Rust 构建任务生成，构建目录和 .so 不需要手动加入 Git。
+产物在 app/build/outputs/apk/debug/。Gradle 会在 APK 构建前自动调用
+`:core:buildRustCore`，为 `arm64-v8a` 和 `armeabi-v7a` 生成并打包 Rust
+核心库及 UniFFI 绑定；不需要手动复制 `.so`。构建目录和生成的 native 库不需要加入 Git。
 
 ## API 速览
 
