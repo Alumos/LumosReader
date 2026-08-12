@@ -1,13 +1,16 @@
 import type { Plugin } from "vite";
 
+export function withoutBookScripts(html: string) {
+  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>|<script\b[^>]*\/\s*>/gi, "");
+}
+
 export function withoutUnsafeSandboxPair(code: string) {
   return code.replace(/allow-scripts\s+allow-same-origin|allow-same-origin\s+allow-scripts/g, "allow-same-origin");
 }
 
 // foliate-js uses blob URLs for section iframes. Android WebView can leave a
-// sandboxed blob iframe waiting forever; browsers such as Via also hide the
-// usual `; wv)` UA token. Use Android itself as the capability signal and feed
-// the already-resolved section HTML through srcdoc.
+// sandboxed blob iframe waiting forever; load script-free sections through
+// srcdoc only when needed, while keeping the original blob path otherwise.
 export function foliateCompatibility(): Plugin {
   return {
     name: "foliate-android-compatibility",
@@ -15,7 +18,8 @@ export function foliateCompatibility(): Plugin {
       const paginator = id.endsWith("/foliate-js/paginator.js");
       const fixedLayout = id.endsWith("/foliate-js/fixed-layout.js");
       if (!paginator && !fixedLayout) return;
-      const androidBlob = "/Android/i.test(navigator.userAgent) && src.startsWith('blob:')";
+      const androidBlob = "src.startsWith('blob:')";
+      const sanitizeBookScripts = "html.replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script\\s*>|<script\\b[^>]*\\/\\s*>/gi, '')";
       const patches = paginator ? [
         [".replace(/(?<=[{\\s;])-epub-/gi, '')", ".replace(/([{\\s;])-epub-/gi, '$1')"],
         ["return new Promise(resolve => {\n            this.#iframe.addEventListener('load', () => {\n                const doc = this.document", `const html = ${androidBlob} ? await fetch(src).then(response => response.text()) : null\n        return new Promise((resolve, reject) => {\n            this.#iframe.addEventListener('load', () => { try {\n                const doc = this.document`],
@@ -36,6 +40,10 @@ export function foliateCompatibility(): Plugin {
         if (!code.includes(from)) throw new Error(`foliate-js compatibility patch is stale: ${id}`);
         code = code.replace(from, to);
       }
+      code = code
+        .replaceAll("if (html == null) this.#iframe.src = src", "if (html == null || " + sanitizeBookScripts + " === html) this.#iframe.src = src")
+        .replaceAll("if (html == null) iframe.src = src", "if (html == null || " + sanitizeBookScripts + " === html) iframe.src = src")
+        .replaceAll("iframe.srcdoc = html", "iframe.srcdoc = " + sanitizeBookScripts);
       return withoutUnsafeSandboxPair(code);
     },
   };
