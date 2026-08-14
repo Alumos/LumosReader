@@ -3,6 +3,7 @@ package xyz.alumos.lumosreader.core
 import android.os.Handler
 import android.os.Looper
 import uniffi.lumos_core.ApiClient
+import uniffi.lumos_core.Annotation
 import uniffi.lumos_core.Book
 import uniffi.lumos_core.ComicPage
 import uniffi.lumos_core.Bookshelf
@@ -21,6 +22,12 @@ internal data class ProgressUpdate(
     val locator: String,
     val callback: ((Result<Unit>) -> Unit)? = null,
 )
+
+internal fun connectionCandidates(address: String): List<String> {
+    val trimmed = address.trim()
+    if (trimmed.contains("://")) return listOf(trimmed)
+    return listOf("http://$trimmed", "https://$trimmed")
+}
 
 internal class ProgressUpdateQueue {
     private val pending = mutableMapOf<String, ProgressUpdate>()
@@ -78,6 +85,8 @@ object LumosSession {
     private val progressLock = Any()
     private var progressQueue = ProgressUpdateQueue()
     private val progressFlushes = mutableMapOf<String, Runnable>()
+    @Volatile
+    private var deviceId = java.util.UUID.randomUUID().toString()
 
     @Volatile
     var client: ApiClient? = null
@@ -89,12 +98,28 @@ object LumosSession {
     @Volatile
     var selectedCollection: List<Book> = emptyList()
 
+    fun setDeviceId(value: String) {
+        value.trim().takeIf { it.isNotEmpty() }?.let { deviceId = it }
+    }
+
     fun connect(address: String, cookie: String?, callback: (Result<Pair<ServerInfo, SessionState>>) -> Unit) {
+        connect(address, cookie, deviceId, callback)
+    }
+
+    fun connect(address: String, cookie: String?, deviceId: String?, callback: (Result<Pair<ServerInfo, SessionState>>) -> Unit) {
         task(callback) {
-            val candidate = createClient(address, cookie)
-            val result = candidate.discover() to candidate.session()
-            synchronized(progressLock) { client = candidate }
-            result
+            var failure: Throwable? = null
+            for (candidateAddress in connectionCandidates(address)) {
+                try {
+                    val candidate = createClient(candidateAddress, cookie, deviceId)
+                    val result = candidate.discover() to candidate.session()
+                    synchronized(progressLock) { client = candidate }
+                    return@task result
+                } catch (error: Throwable) {
+                    failure = error
+                }
+            }
+            throw failure ?: IllegalArgumentException("服务器地址无效")
         }
     }
 
@@ -105,6 +130,33 @@ object LumosSession {
     fun scan(callback: (Result<Unit>) -> Unit) = withClient(callback) { it.scan() }
 
     fun stats(callback: (Result<ReadingStats>) -> Unit) = withClient(callback) { it.stats() }
+
+    fun annotations(bookId: String, callback: (Result<List<Annotation>>) -> Unit) =
+        withClient(callback) { it.annotations(bookId) }
+
+    fun saveAnnotation(
+        bookId: String,
+        kind: String,
+        locator: String,
+        text: String = "",
+        note: String = "",
+        color: String = "",
+        callback: (Result<Annotation>) -> Unit,
+    ) = withClient(callback) { it.saveAnnotation(bookId, kind, locator, text, note, color) }
+
+    fun updateAnnotation(
+        bookId: String,
+        annotationId: String,
+        kind: String,
+        locator: String,
+        text: String = "",
+        note: String = "",
+        color: String = "",
+        callback: (Result<Annotation>) -> Unit,
+    ) = withClient(callback) { it.updateAnnotation(bookId, annotationId, kind, locator, text, note, color) }
+
+    fun deleteAnnotation(bookId: String, annotationId: String, callback: (Result<Unit>) -> Unit) =
+        withClient(callback) { it.deleteAnnotation(bookId, annotationId) }
 
     fun fonts(callback: (Result<List<ServerFont>>) -> Unit) = withClient(callback) { it.fonts() }
 

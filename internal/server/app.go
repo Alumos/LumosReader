@@ -32,6 +32,8 @@ import (
 
 const maxComicPageSize = 64 << 20
 
+const maxBookPageSize = 100
+
 var (
 	allowedFormats = map[string]string{
 		".epub": "epub",
@@ -79,6 +81,21 @@ type ScanStatus struct {
 	Count      int       `json:"count"`
 	ElapsedMS  int64     `json:"elapsed_ms"`
 	Error      string    `json:"error,omitempty"`
+}
+
+type bookQuery struct {
+	Query      string
+	ShelfKind  string
+	Shelf      string
+	Category   string
+	Format     string
+	Tag        string
+	Favorite   bool
+	Progressed bool
+	Sort       string
+	Page       int
+	PageSize   int
+	Paged      bool
 }
 
 type library struct {
@@ -375,6 +392,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/session", a.handleLogin)
 	mux.Handle("DELETE /api/session", a.auth(http.HandlerFunc(a.handleLogout)))
 	mux.Handle("GET /api/books", a.auth(http.HandlerFunc(a.handleBooks)))
+	mux.Handle("POST /api/books/batch-metadata", a.auth(http.HandlerFunc(a.handleBatchMetadata)))
 	mux.Handle("GET /api/scan", a.auth(http.HandlerFunc(a.handleScanStatus)))
 	mux.Handle("POST /api/scan", a.auth(http.HandlerFunc(a.handleScan)))
 	mux.Handle("GET /api/shelves", a.auth(http.HandlerFunc(a.handleShelves)))
@@ -390,6 +408,10 @@ func (a *app) routes() http.Handler {
 	mux.Handle("GET /api/books/{id}/pages/{page}", a.auth(http.HandlerFunc(a.handlePage)))
 	mux.Handle("GET /api/books/{id}/progress", a.auth(http.HandlerFunc(a.handleProgress)))
 	mux.Handle("PUT /api/books/{id}/progress", a.auth(http.HandlerFunc(a.handleSaveProgress)))
+	mux.Handle("GET /api/books/{id}/annotations", a.auth(http.HandlerFunc(a.handleAnnotations)))
+	mux.Handle("POST /api/books/{id}/annotations", a.auth(http.HandlerFunc(a.handleSaveAnnotation)))
+	mux.Handle("PUT /api/books/{id}/annotations/{annotation}", a.auth(http.HandlerFunc(a.handleSaveAnnotation)))
+	mux.Handle("DELETE /api/books/{id}/annotations/{annotation}", a.auth(http.HandlerFunc(a.handleDeleteAnnotation)))
 	mux.Handle("PUT /api/books/{id}/metadata", a.auth(http.HandlerFunc(a.handleSaveMetadata)))
 	mux.Handle("POST /api/books/{id}/reading-time", a.auth(http.HandlerFunc(a.handleReadingTime)))
 	mux.HandleFunc("/", a.handleWeb)
@@ -566,6 +588,17 @@ func secureCookie(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
+func requestDeviceID(r *http.Request) string {
+	if value := strings.TrimSpace(r.Header.Get("X-Lumos-Device-ID")); value != "" && len([]byte(value)) <= 128 && !strings.ContainsAny(value, "\r\n") {
+		return value
+	}
+	if cookie, err := r.Cookie("lumos_session"); err == nil && cookie.Value != "" {
+		sum := sha256.Sum256([]byte("lumos-device:" + cookie.Value))
+		return hex.EncodeToString(sum[:8])
+	}
+	return ""
+}
+
 func loginClientKey(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -619,7 +652,12 @@ func (a *app) clearLoginFailures(r *http.Request) {
 	a.loginFailures.Unlock()
 }
 
-func (a *app) handleBooks(w http.ResponseWriter, _ *http.Request) {
+func (a *app) handleBooks(w http.ResponseWriter, r *http.Request) {
+	query, err := parseBookQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	progress, err := a.store.AllProgress()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "无法读取进度")
@@ -648,7 +686,172 @@ func (a *app) handleBooks(w http.ResponseWriter, _ *http.Request) {
 		}
 		books[index].ReadingSeconds = readingSeconds[books[index].ID]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"books": books, "count": len(books)})
+	books = filterBooks(books, query)
+	total := len(books)
+	if query.Paged {
+		start := (query.Page - 1) * query.PageSize
+		if start >= len(books) {
+			books = []Book{}
+		} else {
+			end := min(start+query.PageSize, len(books))
+			books = books[start:end]
+		}
+	}
+	result := map[string]any{"books": books, "count": len(books)}
+	if query.Paged {
+		result["total"] = total
+		result["page"] = query.Page
+		result["page_size"] = query.PageSize
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func parseBookQuery(r *http.Request) (bookQuery, error) {
+	values := r.URL.Query()
+	query := bookQuery{
+		Query:     strings.TrimSpace(values.Get("q")),
+		ShelfKind: strings.TrimSpace(values.Get("shelf_kind")),
+		Shelf:     strings.TrimSpace(values.Get("shelf")),
+		Category:  strings.TrimSpace(values.Get("category")),
+		Format:    strings.ToLower(strings.TrimSpace(values.Get("format"))),
+		Tag:       strings.TrimSpace(values.Get("tag")),
+		Sort:      strings.ToLower(strings.TrimSpace(values.Get("sort"))),
+		Page:      1,
+	}
+	if query.Sort == "" {
+		query.Sort = "recent"
+	}
+	if query.ShelfKind != "" && query.ShelfKind != "book" && query.ShelfKind != "comic" {
+		return bookQuery{}, errors.New("书籍类型无效")
+	}
+	if query.Format != "" {
+		valid := false
+		for _, format := range allowedFormats {
+			if format == query.Format {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return bookQuery{}, errors.New("书籍格式无效")
+		}
+	}
+	if query.Sort != "recent" && query.Sort != "title" && query.Sort != "progress" && query.Sort != "size" {
+		return bookQuery{}, errors.New("排序方式无效")
+	}
+	var err error
+	if raw := strings.TrimSpace(values.Get("favorite")); raw != "" {
+		query.Favorite, err = parseQueryBool(raw)
+		if err != nil {
+			return bookQuery{}, errors.New("favorite 参数无效")
+		}
+	}
+	if raw := strings.TrimSpace(values.Get("progressed")); raw != "" {
+		query.Progressed, err = parseQueryBool(raw)
+		if err != nil {
+			return bookQuery{}, errors.New("progressed 参数无效")
+		}
+	}
+	if raw := strings.TrimSpace(values.Get("page")); raw != "" {
+		query.Page, err = strconv.Atoi(raw)
+		if err != nil || query.Page < 1 {
+			return bookQuery{}, errors.New("页码无效")
+		}
+		query.Paged = true
+	}
+	if raw := strings.TrimSpace(values.Get("page_size")); raw != "" {
+		query.PageSize, err = strconv.Atoi(raw)
+		if err != nil || query.PageSize < 1 || query.PageSize > maxBookPageSize {
+			return bookQuery{}, errors.New("每页数量无效")
+		}
+		query.Paged = true
+	}
+	if query.Paged && query.PageSize == 0 {
+		query.PageSize = 48
+	}
+	return query, nil
+}
+
+func parseQueryBool(value string) (bool, error) {
+	switch strings.ToLower(value) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, errors.New("invalid boolean")
+	}
+}
+
+func filterBooks(books []Book, query bookQuery) []Book {
+	needle := strings.ToLower(query.Query)
+	filtered := make([]Book, 0, len(books))
+	for _, book := range books {
+		if query.ShelfKind != "" && book.ShelfKind != query.ShelfKind {
+			continue
+		}
+		if query.Shelf != "" && book.Shelf != query.Shelf {
+			continue
+		}
+		if query.Category != "" && book.Category != query.Category {
+			continue
+		}
+		if query.Format != "" && book.Format != query.Format {
+			continue
+		}
+		if query.Tag != "" && !slices.Contains(book.Tags, query.Tag) {
+			continue
+		}
+		if query.Favorite && !book.Favorite {
+			continue
+		}
+		if query.Progressed && book.ProgressTime.IsZero() {
+			continue
+		}
+		if needle != "" {
+			searchable := strings.ToLower(strings.Join([]string{book.Title, book.FileName, book.Author, book.Series}, " "))
+			if !strings.Contains(searchable, needle) {
+				continue
+			}
+		}
+		filtered = append(filtered, book)
+	}
+	slices.SortFunc(filtered, func(a, b Book) int {
+		switch query.Sort {
+		case "title":
+			return strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+		case "progress":
+			if order := compareFloat(b.Progress, a.Progress); order != 0 {
+				return order
+			}
+		case "size":
+			if a.Size != b.Size {
+				if a.Size > b.Size {
+					return -1
+				}
+				return 1
+			}
+		default:
+			if order := b.ProgressTime.Compare(a.ProgressTime); order != 0 {
+				return order
+			}
+			if order := b.Modified.Compare(a.Modified); order != 0 {
+				return order
+			}
+		}
+		return strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+	})
+	return filtered
+}
+
+func compareFloat(a, b float64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
 }
 
 func (a *app) handleBook(w http.ResponseWriter, r *http.Request) {
@@ -723,6 +926,244 @@ func (a *app) handleSaveMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, book)
+}
+
+func (a *app) handleBatchMetadata(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		writeError(w, http.StatusInternalServerError, "书籍元数据不可用")
+		return
+	}
+	var input struct {
+		IDs      []string  `json:"ids"`
+		Favorite *bool     `json:"favorite"`
+		Tags     *[]string `json:"tags"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(input.IDs) == 0 || len(input.IDs) > 200 {
+		writeError(w, http.StatusBadRequest, "批量操作的书籍数量无效")
+		return
+	}
+	if input.Favorite == nil && input.Tags == nil {
+		writeError(w, http.StatusBadRequest, "没有要修改的书籍信息")
+		return
+	}
+	var tags []string
+	var err error
+	if input.Tags != nil {
+		tags, err = normalizeTags(*input.Tags)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	metadata, err := a.store.AllMetadata()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "无法读取书籍元数据")
+		return
+	}
+	updates := make(map[string]BookMetadata, len(input.IDs))
+	seen := make(map[string]struct{}, len(input.IDs))
+	for _, id := range input.IDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			writeError(w, http.StatusBadRequest, "书籍 ID 无效")
+			return
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := a.library.Get(id); !ok {
+			writeError(w, http.StatusNotFound, "书籍不存在")
+			return
+		}
+		current := metadata[id]
+		if input.Favorite != nil {
+			current.Favorite = *input.Favorite
+		}
+		if input.Tags != nil {
+			current.Tags = tags
+		}
+		updates[id] = current
+	}
+	if err := a.store.SaveMetadataBatch(updates); err != nil {
+		writeError(w, http.StatusInternalServerError, "无法保存书籍元数据")
+		return
+	}
+	books := make([]Book, 0, len(updates))
+	for id := range updates {
+		book, _ := a.library.Get(id)
+		if book, err = a.enrichBook(book); err != nil {
+			writeError(w, http.StatusInternalServerError, "无法读取书籍详情")
+			return
+		}
+		books = append(books, book)
+	}
+	slices.SortFunc(books, func(a, b Book) int { return strings.Compare(a.ID, b.ID) })
+	writeJSON(w, http.StatusOK, map[string]any{"books": books, "count": len(books)})
+}
+
+type annotationInput struct {
+	ID      string `json:"id,omitempty"`
+	Kind    string `json:"kind"`
+	Locator string `json:"locator"`
+	Text    string `json:"text,omitempty"`
+	Note    string `json:"note,omitempty"`
+	Color   string `json:"color,omitempty"`
+}
+
+func (a *app) handleAnnotations(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		writeError(w, http.StatusInternalServerError, "批注不可用")
+		return
+	}
+	book, ok := a.book(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "书籍不存在")
+		return
+	}
+	items, err := a.store.Annotations(book.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "无法读取批注")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"annotations": items})
+}
+
+func (a *app) handleSaveAnnotation(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		writeError(w, http.StatusInternalServerError, "批注不可用")
+		return
+	}
+	book, ok := a.book(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "书籍不存在")
+		return
+	}
+	var input annotationInput
+	if err := decodeJSONLimit(r, &input, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	annotationID := strings.TrimSpace(input.ID)
+	if r.Method == http.MethodPut {
+		annotationID = strings.TrimSpace(r.PathValue("annotation"))
+		if input.ID != "" && strings.TrimSpace(input.ID) != annotationID {
+			writeError(w, http.StatusBadRequest, "批注 ID 不一致")
+			return
+		}
+	} else if annotationID == "" {
+		var err error
+		annotationID, err = newAnnotationID()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "无法创建批注")
+			return
+		}
+	}
+	if err := validateAnnotation(annotationID, input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	now := time.Now().UTC()
+	createdAt := now
+	if r.Method == http.MethodPut {
+		existing, found, err := a.store.Annotation(book.ID, annotationID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "无法读取批注")
+			return
+		}
+		if !found {
+			writeError(w, http.StatusNotFound, "批注不存在")
+			return
+		}
+		createdAt = existing.CreatedAt
+	}
+	annotation := Annotation{
+		ID:        annotationID,
+		BookID:    book.ID,
+		Kind:      input.Kind,
+		Locator:   input.Locator,
+		Text:      input.Text,
+		Note:      input.Note,
+		Color:     input.Color,
+		CreatedAt: createdAt,
+		UpdatedAt: now,
+		DeviceID:  requestDeviceID(r),
+	}
+	if r.Method == http.MethodPut {
+		if _, err := a.store.UpdateAnnotation(annotation); err != nil {
+			writeError(w, http.StatusInternalServerError, "无法保存批注")
+			return
+		}
+	} else {
+		if _, found, err := a.store.Annotation(book.ID, annotation.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "无法读取批注")
+			return
+		} else if found {
+			writeError(w, http.StatusConflict, "批注 ID 已存在")
+			return
+		}
+		if err := a.store.SaveAnnotation(annotation); err != nil {
+			writeError(w, http.StatusInternalServerError, "无法保存批注")
+			return
+		}
+	}
+	status := http.StatusOK
+	if r.Method == http.MethodPost {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, annotation)
+}
+
+func (a *app) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		writeError(w, http.StatusInternalServerError, "批注不可用")
+		return
+	}
+	book, ok := a.book(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "书籍不存在")
+		return
+	}
+	deleted, err := a.store.DeleteAnnotation(book.ID, r.PathValue("annotation"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "无法删除批注")
+		return
+	}
+	if !deleted {
+		writeError(w, http.StatusNotFound, "批注不存在")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func validateAnnotation(id string, input annotationInput) error {
+	if id == "" || len([]byte(id)) > 80 || strings.ContainsAny(id, "/\\") {
+		return errors.New("批注 ID 无效")
+	}
+	switch input.Kind {
+	case "bookmark", "highlight", "note":
+	default:
+		return errors.New("批注类型无效")
+	}
+	if strings.TrimSpace(input.Locator) == "" || len([]byte(input.Locator)) > 8192 {
+		return errors.New("批注定位信息无效")
+	}
+	if len([]byte(input.Text)) > 32768 || len([]byte(input.Note)) > 16384 || len([]byte(input.Color)) > 32 {
+		return errors.New("批注内容过长")
+	}
+	return nil
+}
+
+func newAnnotationID() (string, error) {
+	bytes := make([]byte, 16)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(bytes), nil
 }
 
 func normalizeTags(input []string) ([]string, error) {
@@ -1176,7 +1617,7 @@ func (a *app) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "阅读进度无效")
 		return
 	}
-	progress := Progress{BookID: book.ID, Position: input.Position, Locator: input.Locator, UpdatedAt: time.Now().UTC()}
+	progress := Progress{BookID: book.ID, Position: input.Position, Locator: input.Locator, UpdatedAt: time.Now().UTC(), DeviceID: requestDeviceID(r)}
 	if err := a.store.SaveProgress(progress); err != nil {
 		writeError(w, http.StatusInternalServerError, "无法保存进度")
 		return

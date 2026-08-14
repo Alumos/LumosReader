@@ -2,6 +2,16 @@
 
 这里记录可以交付给用户的变化。当前开发版本由 `internal/version/VERSION` 统一维护；正式发布使用同一个 `vX.Y.Z` tag 构建服务端镜像和 Android APK。
 
+## [0.2.1] - 2026-08-14
+
+### Android
+
+- 连接服务端时可以省略 `http://` 或 `https://`，例如 `read.alumos.xyz:16666`。
+
+### 工程
+
+- 统一服务端、Web、Android Rust 核心和客户端版本号。
+
 ## [0.1.9-dev] - 2026-08-11
 
 ### Android

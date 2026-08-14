@@ -1,6 +1,6 @@
 namespace lumos_core {
     [Throws=LumosError]
-    ApiClient create_client(string base_url, string? session_cookie);
+    ApiClient create_client(string base_url, string? session_cookie, string? device_id);
 };
 
 [Error]
@@ -65,6 +65,18 @@ dictionary Progress {
     string updated_at;
 };
 
+dictionary Annotation {
+    string id;
+    string book_id;
+    string kind;
+    string locator;
+    string text;
+    string note;
+    string color;
+    string created_at;
+    string updated_at;
+};
+
 dictionary ServerFont {
     string name;
     string url;
@@ -113,6 +125,10 @@ interface ApiClient {
     [Throws=LumosError] sequence<ComicPage> comic_pages(string book_id);
     [Throws=LumosError] Progress progress(string book_id);
     [Throws=LumosError] Progress save_progress(string book_id, double position, string locator);
+    [Throws=LumosError] sequence<Annotation> annotations(string book_id);
+    [Throws=LumosError] Annotation save_annotation(string book_id, string kind, string locator, string text, string note, string color);
+    [Throws=LumosError] Annotation update_annotation(string book_id, string annotation_id, string kind, string locator, string text, string note, string color);
+    [Throws=LumosError] void delete_annotation(string book_id, string annotation_id);
     [Throws=LumosError] void add_reading_time(string book_id, u32 seconds);
     [Throws=LumosError] Book save_metadata(string book_id, boolean favorite, sequence<string> tags);
     [Throws=LumosError] ReadingStats stats();

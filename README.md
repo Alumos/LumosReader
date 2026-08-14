@@ -185,7 +185,7 @@ cd clients/android
 
 ## API 速览
 
-客户端只需要保存服务端根地址，例如 https://nas.example.com:7767，不要填写 Web 页面路径。
+客户端只需要保存服务端根地址，例如 `https://nas.example.com:7767` 或 `nas.example.com:7767`，不要填写 Web 页面路径。Android 输入省略协议时会自动尝试 HTTP 和 HTTPS。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |

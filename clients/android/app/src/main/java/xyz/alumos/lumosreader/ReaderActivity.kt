@@ -58,13 +58,17 @@ import xyz.alumos.lumosreader.reader.nativeview.EInkControllers
 import xyz.alumos.lumosreader.reader.nativeview.LocalBookParser
 import xyz.alumos.lumosreader.reader.nativeview.NativeDocument
 import xyz.alumos.lumosreader.reader.nativeview.NativeTextPageView
+import xyz.alumos.lumosreader.reader.nativeview.TextAnnotationRange
+import xyz.alumos.lumosreader.reader.nativeview.TextSelection
 import xyz.alumos.lumosreader.reader.nativeview.pageProgress
 import xyz.alumos.lumosreader.reader.nativeview.restoreChapterPosition
 import xyz.alumos.lumosreader.reader.nativeview.restorePagePosition
 import xyz.alumos.lumosreader.reader.nativeview.seekChapterPosition
 import xyz.alumos.lumosreader.reader.nativeview.seekPagePosition
 import uniffi.lumos_core.Book
+import uniffi.lumos_core.Annotation
 import java.io.File
+import org.json.JSONObject
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -120,11 +124,24 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
     private var templateRevision by mutableIntStateOf(0)
     private var deleteTemplateName by mutableStateOf<String?>(null)
     private var catalogKind by mutableStateOf(CatalogKind.CHAPTERS)
+    private var annotations by mutableStateOf<List<Annotation>>(emptyList())
+    private var annotationSelection by mutableStateOf<TextSelection?>(null)
+    private var annotationNoteDraft by mutableStateOf("")
+    private var annotationColorDraft by mutableStateOf("#F1CF69")
+    private var annotationBusy by mutableStateOf(false)
+    private var annotationError by mutableStateOf("")
     private val textChapterLoading = mutableSetOf<Int>()
     @Volatile private var readerDestroyed = false
 
-    private enum class ReaderPanel { CHAPTERS, STYLE }
+    private enum class ReaderPanel { CHAPTERS, STYLE, ANNOTATIONS }
     private enum class CatalogKind { VOLUMES, CHAPTERS }
+    private data class NativeAnnotationLocator(
+        val type: String,
+        val chapter: Int,
+        val start: Int,
+        val end: Int,
+        val fraction: Double,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -137,6 +154,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         setContent { ReaderComposeShell() }
         openTrace("compose installed")
         startedAt = System.currentTimeMillis()
+        loadAnnotations()
         when (book.format) {
             "cbz" -> openComic()
             "pdf" -> openPdf()
@@ -203,12 +221,14 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button({ readerPanel = ReaderPanel.CHAPTERS; composeChrome = false }, Modifier.weight(1f).height(46.dp), shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("章节与卷册") }
                             Button({ readerPanel = ReaderPanel.STYLE; styleAdvanced = false; composeChrome = false }, Modifier.weight(1f).height(46.dp), enabled = textView?.visibility == View.VISIBLE, shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("样式排版") }
+                            Button({ readerPanel = ReaderPanel.ANNOTATIONS; composeChrome = false }, Modifier.weight(1f).height(46.dp), shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("批注") }
                         }
                     }
                 }
                 when (readerPanel) {
                     ReaderPanel.CHAPTERS -> ChapterPanel(Modifier.align(Alignment.Center))
                     ReaderPanel.STYLE -> StylePanel(Modifier.align(Alignment.Center))
+                    ReaderPanel.ANNOTATIONS -> AnnotationPanel(Modifier.align(Alignment.Center))
                     null -> Unit
                 }
                 }
@@ -223,6 +243,80 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                 Column(Modifier.fillMaxSize().padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) { Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.weight(1f)); androidx.compose.material3.TextButton({ readerPanel = null }) { Text("关闭") } }
                     Spacer(Modifier.height(8.dp)); content()
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun AnnotationPanel(modifier: Modifier) {
+        ReaderPanelFrame("批注", modifier) {
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val selection = annotationSelection
+                if (selection != null) {
+                    Text("已选文字", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    Surface(
+                        Modifier.fillMaxWidth(),
+                        shape = LumosShape,
+                        border = lumosBorder(einkMode),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Text(selection.text, Modifier.padding(12.dp), maxLines = 6, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    }
+                    Text("笔记", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    BasicTextField(
+                        value = annotationNoteDraft,
+                        onValueChange = { annotationNoteDraft = it.take(16000) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 70.dp, max = 150.dp).background(MaterialTheme.colorScheme.surfaceVariant).padding(10.dp),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        decorationBox = { input ->
+                            if (annotationNoteDraft.isBlank()) Text("可选：写下这段文字的想法", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            input()
+                        },
+                    )
+                    Text("划线颜色", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("#F1CF69" to "黄", "#9FD8A8" to "绿", "#9FC8E8" to "蓝").forEach { (value, label) ->
+                            androidx.compose.material3.FilterChip(
+                                selected = annotationColorDraft == value,
+                                onClick = { annotationColorDraft = value },
+                                label = { Text(label) },
+                                border = lumosBorder(einkMode),
+                                colors = lumosFilterChipColors(einkMode),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button({ saveSelectedAnnotation("highlight") }, Modifier.weight(1f), enabled = !annotationBusy, shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("保存划线") }
+                        Button({ saveSelectedAnnotation("note") }, Modifier.weight(1f), enabled = !annotationBusy, shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("保存笔记") }
+                    }
+                } else {
+                    Text("长按正文并拖动即可选择文字，然后保存划线或笔记。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                Button({ saveBookmark() }, Modifier.fillMaxWidth(), enabled = !annotationBusy, shape = LumosShape, border = lumosBorder(einkMode), colors = lumosButtonColors(einkMode)) { Text("添加当前位置书签") }
+                if (annotationError.isNotBlank()) Text(annotationError, color = MaterialTheme.colorScheme.error)
+                Text("本书批注 ${annotations.size}", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                if (annotations.isEmpty()) {
+                    Text("还没有保存的批注。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    annotations.forEach { annotation ->
+                        Surface(
+                            Modifier.fillMaxWidth().clickable { locateAnnotation(annotation) },
+                            shape = LumosShape,
+                            border = lumosBorder(einkMode),
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(annotationLabel(annotation.kind), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                                if (annotation.text.isNotBlank()) Text(annotation.text, maxLines = 4, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                if (annotation.note.isNotBlank()) Text(annotation.note, maxLines = 4, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                androidx.compose.material3.TextButton({ deleteAnnotation(annotation) }, enabled = !annotationBusy) { Text("删除") }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -491,6 +585,13 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             onCenter = ::toggleChrome
         }.also { stage.addView(it, FrameLayout.LayoutParams(-1, -1)) }
         view.onPageChanged = { page, total -> onTextLocation(page, total) }
+        view.onSelectionChanged = { selection ->
+            annotationSelection = selection
+            annotationNoteDraft = ""
+            annotationColorDraft = "#F1CF69"
+            readerPanel = ReaderPanel.ANNOTATIONS
+            composeChrome = false
+        }
         view.onStartReached = { if (chapter > 0) showChapter(chapter - 1, 1.0) }
         view.onEndReached = { if (chapter + 1 < (document?.chapters?.size ?: 0)) showChapter(chapter + 1, 0.0) }
         val file = cache.file(book.id, book.format, book.modified)
@@ -553,6 +654,116 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
         }) { cache.restorePublicCache(book) }
     }
 
+    private fun loadAnnotations() {
+        LumosSession.annotations(book.id) { result ->
+            if (readerDestroyed || isFinishing) return@annotations
+            result.onSuccess {
+                annotations = it
+                annotationError = ""
+                applyAnnotationRanges()
+            }.onFailure { annotationError = "批注读取失败：${LumosSession.friendlyError(it)}" }
+        }
+    }
+
+    private fun selectionLocator(selection: TextSelection): String = JSONObject()
+        .put("type", "lumos-native")
+        .put("chapter", chapter)
+        .put("start", selection.start)
+        .put("end", selection.end)
+        .put("fraction", currentProgress)
+        .toString()
+
+    private fun bookmarkLocator(): String = JSONObject()
+        .put("type", "lumos-bookmark")
+        .put("chapter", chapter)
+        .put("fraction", currentProgress)
+        .put("locator", currentLocator)
+        .toString()
+
+    private fun parseNativeLocator(value: String): NativeAnnotationLocator? = runCatching {
+        val json = JSONObject(value)
+        val type = json.optString("type")
+        if (type != "lumos-native" && type != "lumos-bookmark") return@runCatching null
+        NativeAnnotationLocator(
+            type = type,
+            chapter = json.optInt("chapter", -1),
+            start = json.optInt("start", -1),
+            end = json.optInt("end", -1),
+            fraction = json.optDouble("fraction", 0.0).coerceIn(0.0, 1.0),
+        )
+    }.getOrNull()
+
+    private fun applyAnnotationRanges() {
+        val ranges = annotations.mapNotNull { annotation ->
+            val locator = parseNativeLocator(annotation.locator) ?: return@mapNotNull null
+            if (locator.type != "lumos-native" || locator.chapter != chapter || locator.start < 0 || locator.end <= locator.start) return@mapNotNull null
+            TextAnnotationRange(
+                start = locator.start,
+                end = locator.end,
+                text = annotation.text,
+                color = runCatching { Color.parseColor(annotation.color) }.getOrDefault(Color.rgb(241, 207, 105)),
+            )
+        }
+        textView?.setAnnotationRanges(ranges)
+    }
+
+    private fun saveSelectedAnnotation(kind: String) {
+        val selection = annotationSelection ?: return
+        annotationBusy = true
+        annotationError = ""
+        LumosSession.saveAnnotation(book.id, kind, selectionLocator(selection), selection.text, annotationNoteDraft, annotationColorDraft) { result ->
+            annotationBusy = false
+            result.onSuccess {
+                annotations = listOf(it) + annotations
+                annotationSelection = null
+                textView?.clearSelection()
+                applyAnnotationRanges()
+            }.onFailure { annotationError = "批注保存失败：${LumosSession.friendlyError(it)}" }
+        }
+    }
+
+    private fun saveBookmark() {
+        annotationBusy = true
+        annotationError = ""
+        LumosSession.saveAnnotation(book.id, "bookmark", bookmarkLocator()) { result ->
+            annotationBusy = false
+            result.onSuccess { annotations = listOf(it) + annotations }
+                .onFailure { annotationError = "书签保存失败：${LumosSession.friendlyError(it)}" }
+        }
+    }
+
+    private fun deleteAnnotation(annotation: Annotation) {
+        annotationBusy = true
+        annotationError = ""
+        LumosSession.deleteAnnotation(book.id, annotation.id) { result ->
+            annotationBusy = false
+            result.onSuccess {
+                annotations = annotations.filterNot { it.id == annotation.id }
+                applyAnnotationRanges()
+            }.onFailure { annotationError = "批注删除失败：${LumosSession.friendlyError(it)}" }
+        }
+    }
+
+    private fun locateAnnotation(annotation: Annotation) {
+        val locator = parseNativeLocator(annotation.locator)
+        annotationSelection = null
+        if (locator?.type == "lumos-native" && locator.chapter in (document?.chapters?.indices ?: IntRange.EMPTY)) {
+            showChapter(locator.chapter, locator.fraction)
+            textView?.post { textView?.showSelection(locator.start, locator.end, annotation.text) }
+        } else if (locator?.type == "lumos-bookmark" && locator.chapter in (document?.chapters?.indices ?: IntRange.EMPTY)) {
+            showChapter(locator.chapter, locator.fraction)
+        } else {
+            val fraction = runCatching { JSONObject(annotation.locator).optDouble("fraction", currentProgress) }.getOrDefault(currentProgress)
+            seekTo(fraction, locator = "")
+        }
+    }
+
+    private fun annotationLabel(kind: String) = when (kind) {
+        "bookmark" -> "书签"
+        "highlight" -> "划线"
+        else -> "笔记"
+    }
+
     private fun showChapter(index: Int, fraction: Double = 0.0, pageDirection: Int? = null) {
         val doc = document ?: return
         val previousChapter = chapter
@@ -585,6 +796,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             val run = richGeneration.incrementAndGet()
             val imageTarget = (textView?.width ?: resources.displayMetrics.widthPixels).coerceAtLeast(720) * 2
             textView?.setChapter(item.title, rich, emptyMap(), fraction, requestedChapter != previousChapter, direction)
+            applyAnnotationRanges()
             preloadTextAround(doc, requestedChapter)
             if (rich.imageEntries.isEmpty()) {
                 openTrace("first rich text committed index=$requestedChapter chars=${item.text.length} pages=${textView?.pageCount}")
@@ -597,6 +809,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
                             return@onSuccess
                         }
                         textView?.setRichImages(images)
+                        applyAnnotationRanges()
                         openTrace("first rich text committed index=$requestedChapter chars=${item.text.length} images=${images.size} pages=${textView?.pageCount}")
                     }.onFailure { error -> showFailure(error.message ?: "无法加载章节图片") }
                 }) { loadRichImages(doc, rich, imageTarget) }
@@ -605,6 +818,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             richGeneration.incrementAndGet()
             documentImageView?.visibility = View.GONE; textView?.visibility = View.VISIBLE
             textView?.setChapter(item.title, item.text, fraction, requestedChapter != previousChapter, direction)
+            applyAnnotationRanges()
             openTrace("first text committed index=$requestedChapter chars=${item.text.length} pages=${textView?.pageCount}")
             preloadTextAround(doc, requestedChapter)
         }
@@ -759,6 +973,7 @@ class ReaderActivity : androidx.activity.ComponentActivity() {
             textTypeface = typeface(settings.fontName), titleTypeface = typeface(settings.titleFontName),
             backgroundColor = background, textColor = foreground,
         ))
+        applyAnnotationRanges()
     }
 
     private fun showFailure(message: String) { stage.removeAllViews(); stage.addView(TextView(this).apply { text = "$message\n\n返回书库"; gravity = Gravity.CENTER; textSize = 16f; setTextColor(Color.BLACK); setOnClickListener { finish() } }, FrameLayout.LayoutParams(-1, -1)) }

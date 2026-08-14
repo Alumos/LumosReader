@@ -1,6 +1,8 @@
 import {
   BookOpen,
+  Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock3,
   Folder,
@@ -9,6 +11,7 @@ import {
   Library,
   LoaderCircle,
   List,
+  ListChecks,
   LogIn,
   PanelsTopLeft,
   RefreshCw,
@@ -21,7 +24,7 @@ import {
 import { CSSProperties, FormEvent, MouseEvent, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AccountMenu, AccountPanel, UserPanel } from "./AccountPanels";
 import { BookCover } from "./Cover";
-import { Book, ServerInfo, api, fileStem } from "./model";
+import { Book, BookPage, ServerInfo, api, fileStem } from "./model";
 import { warmBookIndex } from "./reader/preload";
 import { applyAppTheme, loadAppTheme } from "./theme";
 
@@ -34,11 +37,13 @@ type Section =
   | { kind: "shelf"; shelfKind: Book["shelf_kind"]; shelf: string; category?: string };
 type SortMode = "recent" | "title" | "progress" | "size";
 type ViewMode = "grid" | "list";
+type PageInfo = { page: number; pageSize: number; total: number };
 function App() {
   const [theme, setTheme] = useState(loadAppTheme);
   const [server, setServer] = useState<ServerInfo>();
   const [authenticated, setAuthenticated] = useState(false);
   const [books, setBooks] = useState<Book[]>([]);
+  const [libraryBooks, setLibraryBooks] = useState<Book[]>([]);
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<Section>({ kind: "all" });
   const [reading, setReading] = useState<Book>();
@@ -52,12 +57,43 @@ function App() {
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [tagFilter, setTagFilter] = useState("all");
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
-  const recent = useMemo(() => books
+  const [page, setPage] = useState(1);
+  const [pageInfo, setPageInfo] = useState<PageInfo>({ page: 1, pageSize: 48, total: 0 });
+  const [libraryReady, setLibraryReady] = useState(false);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIDs, setSelectedIDs] = useState<Set<string>>(() => new Set());
+  const pageRequest = useMemo(() => {
+    const params = new URLSearchParams();
+    const normalized = query.trim();
+    if (normalized) params.set("q", normalized);
+    if (section.kind === "recent") params.set("progressed", "true");
+    if (section.kind === "collection") params.set("shelf_kind", section.shelfKind);
+    if (section.kind === "shelf") {
+      params.set("shelf_kind", section.shelfKind);
+      params.set("shelf", section.shelf);
+      if (section.category) params.set("category", section.category);
+    }
+    if (formatFilter !== "all") params.set("format", formatFilter);
+    if (tagFilter !== "all") params.set("tag", tagFilter);
+    if (favoriteOnly) params.set("favorite", "true");
+    params.set("sort", sortMode);
+    params.set("page", String(page));
+    params.set("page_size", "48");
+    return `/api/books?${params.toString()}`;
+  }, [favoriteOnly, formatFilter, page, query, section, sortMode, tagFilter]);
+  const lastLoadedRequest = useRef("");
+  const pageRequestNumber = useRef(0);
+  const initialLoad = useRef(false);
+  useEffect(() => {
+    setPage(1);
+  }, [favoriteOnly, formatFilter, query, section, sortMode, tagFilter]);
+  const recent = useMemo(() => libraryBooks
     .filter((book) => book.progress_time)
-    .sort((a, b) => (b.progress_time ?? "").localeCompare(a.progress_time ?? "")), [books]);
+    .sort((a, b) => (b.progress_time ?? "").localeCompare(a.progress_time ?? "")), [libraryBooks]);
   const seriesLookup = useMemo(() => {
     const lookup = new Map<string, Book[]>();
-    for (const book of books) {
+    for (const book of libraryBooks) {
       if (book.shelf_kind !== "comic" || !book.series) continue;
       const key = seriesKey(book);
       const group = lookup.get(key);
@@ -65,7 +101,7 @@ function App() {
       else lookup.set(key, [book]);
     }
     return lookup;
-  }, [books]);
+  }, [libraryBooks]);
 
   useEffect(() => {
     applyAppTheme(theme);
@@ -81,6 +117,9 @@ function App() {
     const unauthorized = () => {
       setAuthenticated(false);
       setBooks([]);
+      setLibraryBooks([]);
+      setLibraryReady(false);
+      setSelectedIDs(new Set());
       setReading(undefined);
       setDetails(undefined);
       setPanel(undefined);
@@ -90,10 +129,47 @@ function App() {
     return () => window.removeEventListener("lumos:unauthorized", unauthorized);
   }, []);
 
+  const loadPage = useCallback(async () => {
+    const requestNumber = ++pageRequestNumber.current;
+    setPageLoading(true);
+    try {
+      const result = await api<BookPage>(pageRequest);
+      if (requestNumber !== pageRequestNumber.current) return;
+      setBooks(result.books);
+      const total = result.total ?? result.books.length;
+      setPageInfo({ page: result.page ?? page, pageSize: result.page_size ?? 48, total });
+      lastLoadedRequest.current = pageRequest;
+      const pageCount = Math.max(1, Math.ceil(total / (result.page_size ?? 48)));
+      if (page > pageCount) setPage(1);
+    } finally {
+      if (requestNumber === pageRequestNumber.current) setPageLoading(false);
+    }
+  }, [page, pageRequest]);
+
   const loadBooks = useCallback(async () => {
-    const result = await api<{ books: Book[] }>("/api/books");
-    setBooks(result.books);
-  }, []);
+    const [libraryResult, pageResult] = await Promise.all([
+      api<{ books: Book[] }>("/api/books"),
+      api<BookPage>(pageRequest),
+    ]);
+    setLibraryBooks(libraryResult.books);
+    setBooks(pageResult.books);
+    const total = pageResult.total ?? pageResult.books.length;
+    setPageInfo({ page: pageResult.page ?? page, pageSize: pageResult.page_size ?? 48, total });
+    lastLoadedRequest.current = pageRequest;
+    setLibraryReady(true);
+  }, [page, pageRequest]);
+
+  useEffect(() => {
+    if (!libraryReady || lastLoadedRequest.current === pageRequest) return;
+    const timer = window.setTimeout(() => {
+      loadPage().catch((reason) => setError(reason instanceof Error ? reason.message : "书库查询失败"));
+    }, query.trim() ? 240 : 0);
+    return () => window.clearTimeout(timer);
+  }, [libraryReady, loadPage, pageRequest, query]);
+
+  useEffect(() => {
+    setSelectedIDs(new Set());
+  }, [pageRequest]);
 
   const logout = useCallback(async () => {
     try {
@@ -103,26 +179,34 @@ function App() {
     }
     setAuthenticated(false);
     setBooks([]);
+    setLibraryBooks([]);
+    setLibraryReady(false);
+    setSelectedIDs(new Set());
     setReading(undefined);
     setDetails(undefined);
     setPanel(undefined);
+  }, []);
+
+  const updateBookState = useCallback((updated: Book[]) => {
+    const byID = new Map(updated.map((book) => [book.id, book]));
+    setBooks((current) => current.map((book) => byID.get(book.id) ?? book));
+    setLibraryBooks((current) => current.map((book) => byID.get(book.id) ?? book));
   }, []);
 
   const toggleSeriesFavorite = useCallback(async (seriesBooks: Book[]) => {
     const favorite = !seriesBooks.every((book) => book.favorite);
     setError("");
     try {
-      const updated = await Promise.all(seriesBooks.map((book) => api<Book>(`/api/books/${book.id}/metadata`, {
-        method: "PUT",
-        body: JSON.stringify({ favorite, tags: book.tags ?? [] }),
-      })));
-      const byID = new Map(updated.map((book) => [book.id, book]));
-      setBooks((current) => current.map((book) => byID.get(book.id) ?? book));
+      const result = await api<BookPage>("/api/books/batch-metadata", {
+        method: "POST",
+        body: JSON.stringify({ ids: seriesBooks.map((book) => book.id), favorite }),
+      });
+      updateBookState(result.books);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "系列收藏保存失败");
       await loadBooks().catch(() => undefined);
     }
-  }, [loadBooks]);
+  }, [loadBooks, updateBookState]);
 
   const toggleBookFavorite = useCallback(async (book: Book) => {
     setError("");
@@ -131,26 +215,28 @@ function App() {
         method: "PUT",
         body: JSON.stringify({ favorite: !book.favorite, tags: book.tags ?? [] }),
       });
-      setBooks((current) => current.map((item) => item.id === updated.id ? updated : item));
+      updateBookState([updated]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "收藏保存失败");
       await loadBooks().catch(() => undefined);
     }
-  }, [loadBooks]);
+  }, [loadBooks, updateBookState]);
 
   useEffect(() => {
-    if (!books.length || reading) return;
+    if (!libraryBooks.length || reading) return;
     const requested = new URLSearchParams(window.location.search).get("open");
-    const book = requested ? books.find((item) => item.id === requested) : undefined;
+    const book = requested ? libraryBooks.find((item) => item.id === requested) : undefined;
     if (book) {
       const url = new URL(window.location.href);
       url.searchParams.delete("open");
       window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
       setReading(book);
     }
-  }, [books, reading]);
+  }, [libraryBooks, reading]);
 
   useEffect(() => {
+    if (initialLoad.current) return;
+    initialLoad.current = true;
     Promise.all([
       api<ServerInfo>("/api/server"),
       api<{ authenticated: boolean }>("/api/session"),
@@ -162,7 +248,7 @@ function App() {
       })
       .catch((reason) => setError(reason.message))
       .finally(() => setLoading(false));
-  }, [loadBooks]);
+  }, []);
 
   if (loading) return <Loading />;
   if (!authenticated) {
@@ -179,7 +265,7 @@ function App() {
   }
 
   if (reading) {
-    const collection = books.filter((book) => book.series && book.series === reading.series && book.shelf === reading.shelf && book.category === reading.category);
+    const collection = libraryBooks.filter((book) => book.series && book.series === reading.series && book.shelf === reading.shelf && book.category === reading.category);
     return <Suspense fallback={<Loading />}><Reader book={reading} collection={collection} onBook={setReading} onClose={() => {
       setReading(undefined);
       loadBooks().catch(() => undefined);
@@ -187,18 +273,8 @@ function App() {
   }
 
   const normalized = query.trim().toLocaleLowerCase();
-  const source = section.kind === "recent" ? recent : section.kind === "collection"
-    ? books.filter((book) => book.shelf_kind === section.shelfKind)
-    : section.kind === "shelf"
-    ? books.filter((book) => book.shelf_kind === section.shelfKind && book.shelf === section.shelf && (!section.category || book.category === section.category))
-    : books;
-  const tagOptions = [...new Set(books.flatMap((book) => book.tags ?? []))].sort((a, b) => a.localeCompare(b, "zh-CN"));
-  const visibleBooks = source
-    .filter((book) => `${book.title} ${book.author ?? ""} ${book.series ?? ""}`.toLocaleLowerCase().includes(normalized))
-    .filter((book) => formatFilter === "all" || book.format === formatFilter)
-    .filter((book) => !favoriteOnly || book.favorite)
-    .filter((book) => tagFilter === "all" || book.tags?.includes(tagFilter))
-    .sort((a, b) => compareBooks(a, b, sortMode));
+  const visibleBooks = books;
+  const tagOptions = [...new Set(libraryBooks.flatMap((book) => book.tags ?? []))].sort((a, b) => a.localeCompare(b, "zh-CN"));
   const grouped = viewMode === "grid" ? groupSeries(visibleBooks) : { series: [], standalone: visibleBooks };
   const { series, standalone } = grouped;
 
@@ -206,7 +282,7 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <Brand />
-        <Navigation books={books} section={section} onChange={setSection} />
+        <Navigation books={libraryBooks} section={section} onChange={setSection} />
         <AccountMenu onOpen={setPanel} onLogout={logout} />
       </aside>
 
@@ -231,7 +307,7 @@ function App() {
             }
           }}><RefreshCw size={16} />重新扫描</button>
           <div className="mobile-account"><AccountMenu onOpen={setPanel} onLogout={logout} /></div>
-          <div className="mobile-tabs"><Navigation books={books} section={section} onChange={setSection} compact /></div>
+          <div className="mobile-tabs"><Navigation books={libraryBooks} section={section} onChange={setSection} compact /></div>
         </header>
 
         <div key={sectionKey(section)} className="page-view">
@@ -248,30 +324,49 @@ function App() {
 
           <section className={`library-section ${section.kind !== "all" ? "recent-section" : ""}`}>
             <div className="section-heading">
-              <div><p>{sectionLabel(section)}</p><h2>{heading(section, normalized, series.length + standalone.length)}</h2></div>
+              <div><p>{sectionLabel(section)}</p><h2>{heading(section, normalized, pageInfo.total)}</h2></div>
               <span>服务端 v{server?.version}</span>
             </div>
             <div className="library-toolbar" aria-label="书库筛选和排序">
               <label><span>排序</span><select value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}><option value="recent">最近阅读/添加</option><option value="title">标题</option><option value="progress">阅读进度</option><option value="size">文件大小</option></select></label>
               <label><span>格式</span><select value={formatFilter} onChange={(event) => setFormatFilter(event.target.value as Book["format"] | "all")}><option value="all">全部格式</option>{server?.formats.map((format) => <option key={format} value={format}>{format.toUpperCase()}</option>)}</select></label>
               {tagOptions.length > 0 && <label><span>标签</span><select value={tagFilter} onChange={(event) => setTagFilter(event.target.value)}><option value="all">全部标签</option>{tagOptions.map((tag) => <option key={tag} value={tag}>{tag}</option>)}</select></label>}
-              <button className={`filter-toggle ${favoriteOnly ? "active" : ""}`} aria-pressed={favoriteOnly} onClick={() => setFavoriteOnly((value) => !value)}><Star size={14} />只看收藏</button>
+              <button className={`filter-toggle ${favoriteOnly ? "active" : ""}`} aria-pressed={favoriteOnly} onClick={() => { setPage(1); setFavoriteOnly((value) => !value); }}><Star size={14} />只看收藏</button>
+              <button className={`filter-toggle ${selectionMode ? "active" : ""}`} aria-pressed={selectionMode} onClick={() => { setSelectionMode((value) => !value); setSelectedIDs(new Set()); }}><ListChecks size={14} />批量管理</button>
               <div className="view-toggle" aria-label="视图模式"><button className={viewMode === "grid" ? "active" : ""} aria-label="网格视图" aria-pressed={viewMode === "grid"} onClick={() => setViewMode("grid")}><Grid2X2 size={15} /></button><button className={viewMode === "list" ? "active" : ""} aria-label="列表视图" aria-pressed={viewMode === "list"} onClick={() => setViewMode("list")}><List size={15} /></button></div>
             </div>
+            {selectionMode && <BulkToolbar
+              books={visibleBooks}
+              selectedIDs={selectedIDs}
+              onSelectAll={() => setSelectedIDs(new Set(visibleBooks.map((book) => book.id)))}
+              onClear={() => setSelectedIDs(new Set())}
+              onApply={async (change) => {
+                if (!selectedIDs.size) return;
+                setError("");
+                try {
+                  const result = await api<BookPage>("/api/books/batch-metadata", { method: "POST", body: JSON.stringify({ ids: [...selectedIDs], ...change }) });
+                  updateBookState(result.books);
+                  setSelectedIDs(new Set());
+                } catch (reason) {
+                  setError(reason instanceof Error ? reason.message : "批量修改失败");
+                }
+              }}
+            />}
             {error && <p className="page-error">{error}</p>}
             {visibleBooks.length ? <div className={`book-grid ${viewMode}`}>
-              {series.map((group, index) => <SeriesShelf key={seriesKey(group[0])} books={group} favoriteBooks={seriesLookup.get(seriesKey(group[0])) ?? group} index={index} onOpen={() => setSeriesOpen(seriesLookup.get(seriesKey(group[0])) ?? group)} onFavorite={toggleSeriesFavorite} />)}
-              {standalone.map((book, index) => <BookCard key={book.id} book={book} index={series.length + index} onOpen={() => setReading(book)} onDetails={() => setDetails(book)} onFavorite={() => toggleBookFavorite(book)} viewMode={viewMode} />)}
+              {series.map((group, index) => <SeriesShelf key={seriesKey(group[0])} books={group} favoriteBooks={seriesLookup.get(seriesKey(group[0])) ?? group} index={index} onOpen={() => setSeriesOpen(seriesLookup.get(seriesKey(group[0])) ?? group)} onFavorite={toggleSeriesFavorite} selectionMode={selectionMode} selectedIDs={selectedIDs} onToggle={(ids) => setSelectedIDs((current) => toggleIDs(current, ids))} />)}
+              {standalone.map((book, index) => <BookCard key={book.id} book={book} index={series.length + index} onOpen={() => setReading(book)} onDetails={() => setDetails(book)} onFavorite={() => toggleBookFavorite(book)} viewMode={viewMode} selectionMode={selectionMode} selected={selectedIDs.has(book.id)} onToggle={() => setSelectedIDs((current) => toggleIDs(current, [book.id]))} />)}
             </div> : (
               <div className="empty-library"><BookOpen size={32} /><h3>{section.kind === "recent" ? "还没有阅读记录" : "这里还没有书"}</h3><p>{section.kind === "recent" ? "打开一本书后，它会出现在这里。" : "检查书架目录后重新扫描。"}</p></div>
             )}
+            {pageInfo.total > pageInfo.pageSize && <Pagination page={pageInfo.page} pageSize={pageInfo.pageSize} total={pageInfo.total} loading={pageLoading} onChange={setPage} />}
           </section>
         </div>
       </main>
 
       {panel && <UserPanel kind={panel} server={server} theme={theme} onTheme={setTheme} onClose={() => setPanel(undefined)} onSaved={loadBooks} />}
       {seriesOpen && <VolumePicker books={seriesOpen} onClose={() => setSeriesOpen(undefined)} onOpen={(book) => { setSeriesOpen(undefined); setReading(book); }} />}
-      {details && <BookDetails book={details} onClose={() => setDetails(undefined)} onSaved={(book) => { setDetails(book); setBooks((current) => current.map((item) => item.id === book.id ? book : item)); }} />}
+      {details && <BookDetails book={details} onClose={() => setDetails(undefined)} onSaved={(book) => { setDetails(book); updateBookState([book]); }} />}
     </div>
   );
 }
@@ -326,23 +421,25 @@ function Navigation({ books, section, onChange, compact = false }: { books: Book
   </nav>;
 }
 
-function SeriesShelf({ books, favoriteBooks, index, onOpen, onFavorite }: { books: Book[]; favoriteBooks: Book[]; index: number; onOpen: () => void; onFavorite: (books: Book[]) => Promise<void> }) {
+function SeriesShelf({ books, favoriteBooks, index, onOpen, onFavorite, selectionMode, selectedIDs, onToggle }: { books: Book[]; favoriteBooks: Book[]; index: number; onOpen: () => void; onFavorite: (books: Book[]) => Promise<void>; selectionMode: boolean; selectedIDs: Set<string>; onToggle: (ids: string[]) => void }) {
   const ordered = [...books].sort((a, b) => a.file_name.localeCompare(b.file_name, undefined, { numeric: true }));
   const recent = ordered.filter((book) => book.progress_time).sort((a, b) => (b.progress_time ?? "").localeCompare(a.progress_time ?? ""))[0];
   const representative = recent ?? ordered[0];
   const allFavorite = favoriteBooks.length > 0 && favoriteBooks.every((book) => book.favorite);
   const partialFavorite = favoriteBooks.some((book) => book.favorite) && !allFavorite;
+  const selected = favoriteBooks.length > 0 && favoriteBooks.every((book) => selectedIDs.has(book.id));
   const [busy, setBusy] = useState(false);
   const toggleFavorite = async (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     setBusy(true);
     try { await onFavorite(favoriteBooks); } finally { setBusy(false); }
   };
-  return <article className="book-card series-card series-book-card" style={{ "--delay": `${Math.min(index, 12) * 35}ms` } as CSSProperties}>
-    <button className="series-card-main" aria-label="打开系列" onClick={onOpen}>
+  return <article className={`book-card series-card series-book-card ${selected ? "selected" : ""}`} style={{ "--delay": `${Math.min(index, 12) * 35}ms` } as CSSProperties}>
+    <button className="series-card-main" aria-label={selectionMode ? "选择系列" : "打开系列"} aria-pressed={selectionMode ? selected : undefined} onClick={selectionMode ? () => onToggle(favoriteBooks.map((book) => book.id)) : onOpen}>
       <div className="series-stack"><div className={`cover ${coverColor(index)}`}><BookCover book={representative} /><span>{representative.series?.slice(0, 1)}</span><small>{ordered.length} 卷</small></div></div>
       <div className="book-meta"><h3 title={representative.series}>{representative.series}</h3><p>{ordered.length} 卷 · {recent ? "继续上次阅读" : representative.category || representative.shelf}</p>{representative.progress > 0 && <div className="progress thin"><i style={{ width: `${representative.progress * 100}%` }} /></div>}</div>
     </button>
+    {selectionMode && <button className="book-select" aria-label={selected ? "取消选择系列" : "选择系列"} aria-pressed={selected} onClick={() => onToggle(favoriteBooks.map((book) => book.id))}><Check size={15} /></button>}
     <button className={`series-favorite ${partialFavorite ? "partial" : ""}`} aria-label={allFavorite ? "取消收藏系列" : "收藏系列"} aria-pressed={allFavorite} disabled={busy} onClick={toggleFavorite}><Star size={16} fill={allFavorite || partialFavorite ? "currentColor" : "none"} /></button>
   </article>;
 }
@@ -363,21 +460,51 @@ function VolumePicker({ books, onClose, onOpen }: { books: Book[]; onClose: () =
   </div>;
 }
 
-function BookCard({ book, index, onOpen, onDetails, onFavorite, viewMode }: { book: Book; index: number; onOpen: () => void; onDetails: () => void; onFavorite: () => Promise<void>; viewMode: ViewMode }) {
+function BookCard({ book, index, onOpen, onDetails, onFavorite, viewMode, selectionMode, selected, onToggle }: { book: Book; index: number; onOpen: () => void; onDetails: () => void; onFavorite: () => Promise<void>; viewMode: ViewMode; selectionMode: boolean; selected: boolean; onToggle: () => void }) {
   const [busy, setBusy] = useState(false);
   const toggleFavorite = async (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     setBusy(true);
     try { await onFavorite(); } finally { setBusy(false); }
   };
-  return <article className={`book-card ${viewMode}`} style={{ "--delay": `${Math.min(index, 12) * 35}ms` } as CSSProperties}>
-    <button className="book-card-main" onClick={onOpen} aria-label={`打开${book.title}`}>
+  return <article className={`book-card ${viewMode} ${selected ? "selected" : ""}`} style={{ "--delay": `${Math.min(index, 12) * 35}ms` } as CSSProperties}>
+    <button className="book-card-main" onClick={selectionMode ? onToggle : onOpen} aria-label={selectionMode ? "选择书籍" : `打开${book.title}`} aria-pressed={selectionMode ? selected : undefined}>
       <div className={`cover ${coverColor(index)}`}><BookCover book={book} /><span>{book.title.slice(0, 1)}</span><small>{book.format.toUpperCase()}</small></div>
       <div className="book-meta"><h3 title={book.title}>{book.title}</h3><p>{book.author || formatSize(book.size)}</p>{book.progress > 0 && <div className="progress thin"><i style={{ width: `${book.progress * 100}%` }} /></div>}{viewMode === "list" && book.tags?.length ? <small className="book-tags">{book.tags.join(" · ")}</small> : null}</div>
     </button>
+    {selectionMode && <button className="book-select" aria-label={selected ? `取消选择${book.title}` : `选择${book.title}`} aria-pressed={selected} onClick={onToggle}><Check size={15} /></button>}
     <button className="book-favorite" aria-label={book.favorite ? `取消收藏${book.title}` : `收藏${book.title}`} aria-pressed={book.favorite} disabled={busy} onClick={toggleFavorite}><Star size={16} fill={book.favorite ? "currentColor" : "none"} /></button>
     <button className="book-card-details" aria-label={`查看${book.title}详情`} onClick={onDetails}><Info size={15} /></button>
   </article>;
+}
+
+function BulkToolbar({ books, selectedIDs, onSelectAll, onClear, onApply }: { books: Book[]; selectedIDs: Set<string>; onSelectAll: () => void; onClear: () => void; onApply: (change: { favorite?: boolean; tags?: string[] }) => Promise<void> }) {
+  const [tags, setTags] = useState("");
+  const [busy, setBusy] = useState(false);
+  const run = async (change: { favorite?: boolean; tags?: string[] }) => {
+    setBusy(true);
+    try { await onApply(change); } finally { setBusy(false); }
+  };
+  return <div className="bulk-toolbar" aria-label="批量管理工具">
+    <span>{selectedIDs.size ? `已选择 ${selectedIDs.size} 本` : "未选择书籍"}</span>
+    <button type="button" onClick={onSelectAll} disabled={busy || !books.length}>全选当前页</button>
+    <button type="button" onClick={onClear} disabled={busy || !selectedIDs.size}>清空选择</button>
+    <button type="button" onClick={() => void run({ favorite: true })} disabled={busy || !selectedIDs.size}><Star size={13} />收藏</button>
+    <button type="button" onClick={() => void run({ favorite: false })} disabled={busy || !selectedIDs.size}>取消收藏</button>
+    <form onSubmit={(event) => { event.preventDefault(); void run({ tags: tags.split(/[,，]/).map((value) => value.trim()).filter(Boolean) }); }}>
+      <input value={tags} onChange={(event) => setTags(event.target.value)} placeholder="设置标签" aria-label="批量设置标签" disabled={busy || !selectedIDs.size} />
+      <button type="submit" disabled={busy || !selectedIDs.size}><Tag size={13} />应用标签</button>
+    </form>
+  </div>;
+}
+
+function Pagination({ page, pageSize, total, loading, onChange }: { page: number; pageSize: number; total: number; loading: boolean; onChange: (page: number) => void }) {
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  return <nav className="library-pagination" aria-label="书库分页">
+    <button aria-label="上一页" disabled={loading || page <= 1} onClick={() => onChange(page - 1)}><ChevronLeft size={16} /></button>
+    <span>{page} / {pageCount}<small>{loading ? "正在加载" : `${total} 本`}</small></span>
+    <button aria-label="下一页" disabled={loading || page >= pageCount} onClick={() => onChange(page + 1)}><ChevronRight size={16} /></button>
+  </nav>;
 }
 
 function BookDetails({ book, onClose, onSaved }: { book: Book; onClose: () => void; onSaved: (book: Book) => void }) {
@@ -480,6 +607,16 @@ function groupSeries(books: Book[]) {
 
 function seriesKey(book: Book) {
   return `${book.shelf_kind}/${book.shelf}/${book.category ?? ""}/${book.series ?? ""}`;
+}
+
+function toggleIDs(current: Set<string>, ids: string[]) {
+  const next = new Set(current);
+  const shouldSelect = ids.some((id) => !next.has(id));
+  for (const id of ids) {
+    if (shouldSelect) next.add(id);
+    else next.delete(id);
+  }
+  return next;
 }
 
 function sectionKey(section: Section) {

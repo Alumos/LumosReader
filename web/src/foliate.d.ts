@@ -32,5 +32,15 @@ interface FoliateViewElement extends HTMLElement {
   goRight: () => Promise<void>;
   goTo: (target: unknown) => Promise<unknown>;
   goToFraction: (fraction: number) => Promise<void>;
+  getCFI: (index: number, range?: Range) => string;
+  addAnnotation: (annotation: { value: string; color?: string; note?: string }) => Promise<unknown>;
+  deleteAnnotation: (annotation: { value: string }) => Promise<unknown>;
+  showAnnotation: (annotation: { value: string }) => Promise<unknown>;
   close: () => void;
+}
+
+declare module "foliate-js/overlayer.js" {
+  export const Overlayer: {
+    highlight: (rects: unknown[], options?: { color?: string }) => SVGElement;
+  };
 }

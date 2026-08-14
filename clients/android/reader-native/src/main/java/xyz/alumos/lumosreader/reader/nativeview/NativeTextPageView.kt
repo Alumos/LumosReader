@@ -4,9 +4,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.Layout
 import android.text.SpannableString
 import android.text.SpannableStringBuilder
@@ -25,7 +28,20 @@ import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+data class TextSelection(val start: Int, val end: Int, val text: String)
+
+data class TextAnnotationRange(
+    val start: Int,
+    val end: Int,
+    val text: String = "",
+    val color: Int = Color.rgb(241, 207, 105),
+)
 
 class NativeTextPageView(context: Context) : View(context) {
     data class Style(
@@ -47,7 +63,7 @@ class NativeTextPageView(context: Context) : View(context) {
     )
 
     private data class RenderedChapter(val text: CharSequence, val slices: List<NativeLayoutSlice>)
-    private data class PositionedLayout(val value: StaticLayout, val top: Int, val lineCount: Int)
+    private data class PositionedLayout(val value: StaticLayout, val top: Int, val lineCount: Int, val start: Int, val end: Int)
 
     private val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private var content = ""
@@ -59,19 +75,36 @@ class NativeTextPageView(context: Context) : View(context) {
     private var starts = intArrayOf(0)
     private var contentLeft = 0
     private var contentRight = 0
+    private var renderedContent: CharSequence = ""
     private var pageAnimation = "slide"
+    private var annotationRanges: List<TextAnnotationRange> = emptyList()
+    private val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val annotationPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val touchHandler = Handler(Looper.getMainLooper())
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var downOffset = -1
+    private var selectionAnchor = -1
+    private var selectionFocus = -1
+    private var touchMoved = false
+    private var selecting = false
+    private var longPressTriggered = false
+    private var longPressTask: Runnable? = null
     var page = 0; private set
     val pageCount get() = starts.size
     var onPageChanged: ((Int, Int) -> Unit)? = null
     var onStartReached: (() -> Unit)? = null
     var onEndReached: (() -> Unit)? = null
     var onCenter: (() -> Unit)? = null
+    var onSelectionChanged: ((TextSelection) -> Unit)? = null
 
     private var style = Style(20f, 1.75f, 28, 28, 24, 24, "left", 0f, 1f, 0f, 0, null, null, Color.WHITE, Color.BLACK)
 
     init { setBackgroundColor(Color.WHITE); isHapticFeedbackEnabled = false }
 
     fun setText(value: String, fraction: Double = 0.0) {
+        clearSelection()
         releaseRichImages()
         richText = null
         chapterTitle = ""
@@ -80,6 +113,7 @@ class NativeTextPageView(context: Context) : View(context) {
     }
 
     fun setChapter(title: String, value: String, fraction: Double = 0.0, animate: Boolean = false, direction: Int = 1) {
+        clearSelection()
         releaseRichImages()
         richText = null
         val hadContent = content.isNotEmpty()
@@ -100,6 +134,7 @@ class NativeTextPageView(context: Context) : View(context) {
         animate: Boolean = false,
         direction: Int = 1,
     ) {
+        clearSelection()
         val hadContent = content.isNotEmpty()
         releaseRichImages()
         richText = value
@@ -121,6 +156,33 @@ class NativeTextPageView(context: Context) : View(context) {
     }
 
     fun clearRichImages() = releaseRichImages()
+
+    fun setAnnotationRanges(value: List<TextAnnotationRange>) {
+        annotationRanges = value
+        invalidate()
+    }
+
+    fun showSelection(start: Int, end: Int, text: String = "") {
+        val resolved = resolveRange(TextAnnotationRange(start, end, text)) ?: return
+        selectionAnchor = resolved.first
+        selectionFocus = resolved.second
+        val target = starts.indexOfLast { it <= resolved.first }.coerceAtLeast(0)
+        if (target != page && target in starts.indices) {
+            page = target
+            onPageChanged?.invoke(page, pageCount)
+        }
+        invalidate()
+    }
+
+    fun clearSelection() {
+        longPressTask?.let(touchHandler::removeCallbacks)
+        longPressTask = null
+        selecting = false
+        longPressTriggered = false
+        selectionAnchor = -1
+        selectionFocus = -1
+        invalidate()
+    }
 
     fun applyStyle(value: Style) {
         if (style == value) return
@@ -175,6 +237,7 @@ class NativeTextPageView(context: Context) : View(context) {
         if (content.isEmpty() && chapterTitle.isEmpty() && richText?.blocks?.isNotEmpty() != true) {
             layouts = emptyList()
             contentHeight = 0
+            renderedContent = ""
             starts = intArrayOf(0)
             page = 0
             invalidate()
@@ -204,6 +267,7 @@ class NativeTextPageView(context: Context) : View(context) {
             val text = buildPlainText(renderedText, baseLineHeightPx)
             RenderedChapter(text, listOf(NativeLayoutSlice(0, text.length, style.alignment == "justify")))
         }
+        renderedContent = rendered.text
         // StaticLayout justification is global and ignores paragraph AlignmentSpan values.
         var layoutTop = 0
         layouts = rendered.slices.mapNotNull { slice ->
@@ -216,7 +280,7 @@ class NativeTextPageView(context: Context) : View(context) {
             applyJustification(builder, slice.justified)
             val value = builder.build()
             val lineCount = nativeVisibleLineCount(value.lineCount, text.last() == '\n')
-            PositionedLayout(value, layoutTop, lineCount).also {
+            PositionedLayout(value, layoutTop, lineCount, slice.start, slice.end).also {
                 layoutTop += value.getLineTop(lineCount)
             }
         }
@@ -483,12 +547,109 @@ class NativeTextPageView(context: Context) : View(context) {
         richImages = emptyMap()
     }
 
+    private fun offsetForPosition(x: Float, y: Float): Int {
+        if (layouts.isEmpty() || width <= 0 || height <= 0) return -1
+        val density = resources.displayMetrics.density
+        val top = (style.topPaddingDp * density).roundToInt()
+        val pageTop = starts[page]
+        val pageBottom = starts.getOrNull(page + 1) ?: contentHeight
+        val targetY = (y - top + pageTop).roundToInt().coerceIn(pageTop, pageBottom.coerceAtLeast(pageTop))
+        val positioned = layouts.firstOrNull { targetY >= it.top && targetY < it.top + it.value.getLineTop(it.lineCount) }
+            ?: layouts.lastOrNull { it.top <= targetY }
+            ?: return -1
+        val localY = (targetY - positioned.top).coerceIn(0, positioned.value.height.coerceAtLeast(1) - 1)
+        val line = positioned.value.getLineForVertical(localY).coerceIn(0, (positioned.lineCount - 1).coerceAtLeast(0))
+        val localX = (x - contentLeft).coerceIn(0f, positioned.value.width.toFloat())
+        return (positioned.start + positioned.value.getOffsetForHorizontal(line, localX))
+            .coerceIn(positioned.start, positioned.end)
+    }
+
+    private fun wordRange(offset: Int): Pair<Int, Int> {
+        val text = renderedContent.toString()
+        if (text.isEmpty()) return 0 to 0
+        val point = offset.coerceIn(0, text.lastIndex)
+        if (text[point].isWhitespace()) return point to (point + 1).coerceAtMost(text.length)
+        var start = point
+        var end = point + 1
+        while (start > 0 && !text[start - 1].isWhitespace()) start--
+        while (end < text.length && !text[end].isWhitespace()) end++
+        return start to end
+    }
+
+    private fun currentSelection(): TextSelection? {
+        if (selectionAnchor < 0 || selectionFocus < 0) return null
+        var start = min(selectionAnchor, selectionFocus)
+        var end = max(selectionAnchor, selectionFocus)
+        if (start == end && renderedContent.isNotEmpty()) {
+            if (end < renderedContent.length) end++ else start = (start - 1).coerceAtLeast(0)
+        }
+        if (end <= start) return null
+        return TextSelection(start, end, renderedContent.subSequence(start, end).toString())
+    }
+
+    private fun emitSelection() {
+        currentSelection()?.let { selection ->
+            onSelectionChanged?.invoke(selection)
+            invalidate()
+        }
+    }
+
+    private fun resolveRange(range: TextAnnotationRange): Pair<Int, Int>? {
+        val text = renderedContent.toString()
+        if (text.isEmpty()) return null
+        val hintedStart = range.start.coerceIn(0, text.length)
+        if (range.text.isBlank()) return hintedStart to range.end.coerceIn(hintedStart, text.length)
+        val hintedEnd = (hintedStart + range.text.length).coerceAtMost(text.length)
+        if (text.substring(hintedStart, hintedEnd) == range.text) return hintedStart to hintedEnd
+        var bestStart = -1
+        var bestDistance = Int.MAX_VALUE
+        var searchStart = 0
+        while (searchStart <= text.length) {
+            val found = text.indexOf(range.text, searchStart)
+            if (found < 0) break
+            val distance = abs(found - range.start)
+            if (distance < bestDistance) {
+                bestStart = found
+                bestDistance = distance
+            }
+            searchStart = found + 1
+        }
+        return if (bestStart >= 0) bestStart to (bestStart + range.text.length) else null
+    }
+
+    private fun drawHighlight(canvas: Canvas, positioned: PositionedLayout, start: Int, end: Int, paint: Paint) {
+        val localStart = max(start, positioned.start)
+        val localEnd = min(end, positioned.end)
+        if (localEnd <= localStart) return
+        val firstOffset = localStart - positioned.start
+        val lastOffset = localEnd - positioned.start - 1
+        val firstLine = positioned.value.getLineForOffset(firstOffset)
+        val lastLine = positioned.value.getLineForOffset(lastOffset.coerceAtLeast(firstOffset))
+        for (line in firstLine..lastLine) {
+            val lineStart = positioned.value.getLineStart(line)
+            val lineEnd = positioned.value.getLineEnd(line)
+            val selectedStart = if (line == firstLine) firstOffset else lineStart
+            val selectedEnd = if (line == lastLine) (lastOffset + 1).coerceAtMost(lineEnd) else lineEnd
+            if (selectedEnd <= selectedStart) continue
+            val firstX = positioned.value.getPrimaryHorizontal(selectedStart)
+            val lastX = positioned.value.getPrimaryHorizontal(selectedEnd)
+            canvas.drawRect(
+                min(firstX, lastX),
+                positioned.value.getLineTop(line).toFloat(),
+                max(firstX, lastX).coerceAtLeast(min(firstX, lastX) + 1f),
+                positioned.value.getLineBottom(line).toFloat(),
+                paint,
+            )
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (layouts.isEmpty()) return
         val density = resources.displayMetrics.density
         val pageTop = starts[page].toFloat()
         val pageBottom = starts.getOrNull(page + 1)?.toFloat() ?: contentHeight.toFloat()
+        val selection = currentSelection()
         canvas.save()
         val top = (style.topPaddingDp * density).roundToInt().toFloat()
         val bottom = (style.bottomPaddingDp * density).roundToInt().toFloat()
@@ -503,6 +664,16 @@ class NativeTextPageView(context: Context) : View(context) {
                 canvas.save()
                 canvas.translate(0f, positioned.top.toFloat())
                 canvas.clipRect(0f, 0f, positioned.value.width.toFloat(), (layoutBottom - positioned.top).toFloat())
+                annotationPaint.alpha = 92
+                annotationRanges.forEach { range ->
+                    resolveRange(range)?.let { (start, end) ->
+                        annotationPaint.color = range.color
+                        drawHighlight(canvas, positioned, start, end, annotationPaint)
+                    }
+                }
+                selectionPaint.color = Color.rgb(235, 203, 77)
+                selectionPaint.alpha = 125
+                selection?.let { drawHighlight(canvas, positioned, it.start, it.end, selectionPaint) }
                 positioned.value.draw(canvas)
                 canvas.restore()
             }
@@ -511,20 +682,78 @@ class NativeTextPageView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action != MotionEvent.ACTION_UP) return true
-        when {
-            event.x < width * .3f -> previous()
-            event.x > width * .7f -> next()
-            else -> onCenter?.invoke()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                clearSelection()
+                downX = event.x
+                downY = event.y
+                downOffset = offsetForPosition(event.x, event.y)
+                touchMoved = false
+                selecting = false
+                longPressTriggered = false
+                longPressTask?.let(touchHandler::removeCallbacks)
+                val task = Runnable {
+                    if (!touchMoved && downOffset >= 0 && renderedContent.isNotEmpty()) {
+                        val (start, end) = wordRange(downOffset)
+                        selectionAnchor = start
+                        selectionFocus = end
+                        selecting = true
+                        longPressTriggered = true
+                        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        emitSelection()
+                    }
+                }
+                longPressTask = task
+                touchHandler.postDelayed(task, LONG_PRESS_TIMEOUT_MS)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) {
+                    touchMoved = true
+                    if (!selecting) longPressTask?.let(touchHandler::removeCallbacks)
+                }
+                if (selecting) {
+                    offsetForPosition(event.x, event.y).takeIf { it >= 0 }?.let { selectionFocus = it; emitSelection() }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                longPressTask?.let(touchHandler::removeCallbacks)
+                longPressTask = null
+                if (selecting) {
+                    offsetForPosition(event.x, event.y).takeIf { it >= 0 }?.let { selectionFocus = it }
+                    emitSelection()
+                    selecting = false
+                    return true
+                }
+                if (longPressTriggered || touchMoved) return true
+                when {
+                    event.x < width * .3f -> previous()
+                    event.x > width * .7f -> next()
+                    else -> onCenter?.invoke()
+                }
+                performClick()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                longPressTask?.let(touchHandler::removeCallbacks)
+                longPressTask = null
+                selecting = false
+                return true
+            }
         }
-        performClick()
         return true
     }
 
     override fun performClick(): Boolean { super.performClick(); return true }
 
     override fun onDetachedFromWindow() {
+        longPressTask?.let(touchHandler::removeCallbacks)
         releaseRichImages()
         super.onDetachedFromWindow()
+    }
+
+    private companion object {
+        const val LONG_PRESS_TIMEOUT_MS = 460L
     }
 }

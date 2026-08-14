@@ -23,7 +23,7 @@ function KindleCover({ book }: { book: Book }) {
     let active = true;
     let objectURL = "";
     import("foliate-js/view.js")
-      .then(({ makeBook }) => makeBook(new RemoteFile(contentURL(book), `${book.title}.${book.format}`, book.size, mimeType(book.format))))
+      .then(({ makeBook }) => makeBook(new RemoteFile(contentURL(book), `${book.title}.${book.format}`, book.size, mimeType(book.format), book.modified)))
       .then(async (parsed) => {
         try { return await parsed.getCover?.(); }
         finally { parsed.destroy?.(); }

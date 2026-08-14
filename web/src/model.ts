@@ -51,12 +51,53 @@ export type ScanStatus = {
   error?: string;
 };
 
+export type BookPage = {
+  books: Book[];
+  count: number;
+  total?: number;
+  page?: number;
+  page_size?: number;
+};
+
+export type AnnotationKind = "bookmark" | "highlight" | "note";
+
+export type Annotation = {
+  id: string;
+  book_id: string;
+  kind: AnnotationKind;
+  locator: string;
+  text?: string;
+  note?: string;
+  color?: string;
+  created_at: string;
+  updated_at: string;
+};
+
+const deviceStorageKey = "lumos-device-id";
+
+function deviceID() {
+  try {
+    const stored = localStorage.getItem(deviceStorageKey);
+    if (stored) return stored;
+    const generated = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem(deviceStorageKey, generated);
+    return generated;
+  } catch {
+    return "web-session";
+  }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const jsonBody = init?.body && !(init.body instanceof FormData);
+  const headers = new Headers(init?.headers);
+  headers.set("X-Lumos-Device-ID", deviceID());
+  if (jsonBody) headers.set("Content-Type", "application/json");
   const response = await fetch(path, {
     credentials: "same-origin",
     ...init,
-    headers: jsonBody ? { "Content-Type": "application/json", ...init?.headers } : init?.headers,
+    headers,
   });
   if (response.status === 401) window.dispatchEvent(new Event("lumos:unauthorized"));
   if (!response.ok) {
@@ -85,7 +126,18 @@ class RemoteSlice {
 
 const remoteBlockSize = 512 * 1024;
 const remoteBlockLimit = 32;
+const remoteFileCacheLimit = 4;
 const remoteBlockCaches = new Map<string, Map<number, Promise<ArrayBuffer>>>();
+
+function touchRemoteCache(cacheKey: string, cache: Map<number, Promise<ArrayBuffer>>) {
+  remoteBlockCaches.delete(cacheKey);
+  remoteBlockCaches.set(cacheKey, cache);
+  while (remoteBlockCaches.size > remoteFileCacheLimit) {
+    const oldest = remoteBlockCaches.keys().next().value;
+    if (oldest === undefined) break;
+    remoteBlockCaches.delete(oldest);
+  }
+}
 
 async function fetchRemoteRange(url: string, start: number, size: number) {
   const response = await fetch(url, {
@@ -100,14 +152,18 @@ async function fetchRemoteRange(url: string, start: number, size: number) {
 
 // File-compatible ranges let foliate-js read archives and Kindle files without downloading them whole.
 export class RemoteFile {
-  readonly lastModified = Date.now();
+  readonly lastModified: number;
 
   constructor(
     readonly url: string,
     readonly name: string,
     readonly size: number,
     readonly type: string,
-  ) {}
+    readonly revision = "",
+  ) {
+    const parsed = Date.parse(revision);
+    this.lastModified = Number.isFinite(parsed) ? parsed : Date.now();
+  }
 
   slice(start = 0, end = this.size, type = this.type) {
     const from = Math.max(0, Math.min(this.size, start < 0 ? this.size + start : start));
@@ -127,11 +183,13 @@ export class RemoteFile {
 
     const first = Math.floor(from / remoteBlockSize) * remoteBlockSize;
     const last = Math.floor((from + length - 1) / remoteBlockSize) * remoteBlockSize;
-    const cacheKey = `${this.url}:${this.size}`;
+    const cacheKey = `${this.url}:${this.size}:${this.revision}`;
     let cache = remoteBlockCaches.get(cacheKey);
     if (!cache) {
       cache = new Map();
-      remoteBlockCaches.set(cacheKey, cache);
+      touchRemoteCache(cacheKey, cache);
+    } else {
+      touchRemoteCache(cacheKey, cache);
     }
     const blocks: Promise<ArrayBuffer>[] = [];
     for (let offset = first; offset <= last; offset += remoteBlockSize) {
@@ -143,10 +201,10 @@ export class RemoteFile {
         }
         block = fetchRemoteRange(this.url, offset, Math.min(remoteBlockSize, this.size - offset));
         cache.set(offset, block);
-        block.catch(() => {
-          if (cache?.get(offset) === block) cache.delete(offset);
-          if (!cache?.size) remoteBlockCaches.delete(cacheKey);
-        });
+      block.catch(() => {
+        if (cache?.get(offset) === block) cache.delete(offset);
+        if (!cache?.size && remoteBlockCaches.get(cacheKey) === cache) remoteBlockCaches.delete(cacheKey);
+      });
       } else {
         cache.delete(offset);
         cache.set(offset, block);
@@ -180,6 +238,29 @@ export function saveProgress(bookID: string, position: number, locator: string, 
     body: JSON.stringify({ position: Math.max(0, Math.min(1, position)), locator }),
     keepalive,
   });
+}
+
+export async function loadAnnotations(bookID: string) {
+  const result = await api<{ annotations?: Annotation[] | null }>(`/api/books/${encodeURIComponent(bookID)}/annotations`);
+  return { annotations: Array.isArray(result.annotations) ? result.annotations : [] };
+}
+
+export function saveAnnotation(bookID: string, input: Pick<Annotation, "kind" | "locator" | "text" | "note" | "color">) {
+  return api<Annotation>(`/api/books/${encodeURIComponent(bookID)}/annotations`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAnnotation(bookID: string, annotationID: string, input: Pick<Annotation, "kind" | "locator" | "text" | "note" | "color">) {
+  return api<Annotation>(`/api/books/${encodeURIComponent(bookID)}/annotations/${encodeURIComponent(annotationID)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteAnnotation(bookID: string, annotationID: string) {
+  return api<void>(`/api/books/${encodeURIComponent(bookID)}/annotations/${encodeURIComponent(annotationID)}`, { method: "DELETE" });
 }
 
 export function addReadingTime(bookID: string, seconds: number) {

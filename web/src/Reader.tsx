@@ -1,13 +1,13 @@
-import { ArrowLeft, ChevronLeft, ChevronRight, ListTree, LocateFixed, Save, Settings2, Trash2, X } from "lucide-react";
+import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, Highlighter, ListTree, LocateFixed, Save, Settings2, StickyNote, Trash2, X } from "lucide-react";
 import { CSSProperties, useCallback, useEffect, useState } from "react";
 import { cachedFontURL, FontLibrary } from "./Fonts";
-import { Book, fileStem } from "./model";
+import { Annotation, AnnotationKind, Book, deleteAnnotation, fileStem, loadAnnotations, saveAnnotation } from "./model";
 import { installFoliatePolyfills } from "./reader/compat";
 import { ComicReader, PDFReader, TextReader } from "./reader/DocumentReaders";
 import { FoliateReader } from "./reader/FoliateReader";
 import { useReadingTimer } from "./reader/hooks";
 import { builtInTemplates, loadSettings, loadTemplates, withoutTemplate } from "./reader/settings";
-import { Chapter, ReaderControls, ReadingSettings, ReadingTemplate } from "./reader/types";
+import { Chapter, ReaderControls, ReaderSelection, ReadingSettings, ReadingTemplate } from "./reader/types";
 
 installFoliatePolyfills();
 
@@ -22,8 +22,12 @@ export function Reader({ book, collection, onBook, onClose }: { book: Book; coll
   const [progress, setProgress] = useState(book.progress);
   const [settings, setSettings] = useState(loadSettings);
   const [customTemplates, setCustomTemplates] = useState(loadTemplates);
-  const [panel, setPanel] = useState<"menu" | "settings">();
+  const [panel, setPanel] = useState<"menu" | "settings" | "annotations">();
   const [controls, setControls] = useState<ReaderControls>();
+  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [annotationSelection, setAnnotationSelection] = useState<ReaderSelection>();
+  const [annotationError, setAnnotationError] = useState("");
+  const [annotationBusy, setAnnotationBusy] = useState(false);
   const [customFontURL, setCustomFontURL] = useState("");
   const imageComic = book.format === "cbz";
   const visualPages = imageComic || Boolean(book.fixed_layout);
@@ -31,6 +35,74 @@ export function Reader({ book, collection, onBook, onClose }: { book: Book; coll
   const direction = settings.readingDirection === "auto" ? book.page_direction ?? "ltr" : settings.readingDirection;
   const connectControls = useCallback((value?: ReaderControls) => setControls(value), []);
   const toggleMenu = useCallback(() => setPanel((current) => current === "menu" ? undefined : "menu"), []);
+  const openAnnotations = useCallback(() => setPanel("annotations"), []);
+
+  useEffect(() => {
+    let active = true;
+    setAnnotations([]);
+    setAnnotationSelection(undefined);
+    setAnnotationError("");
+    loadAnnotations(book.id).then((result) => {
+      if (active) setAnnotations(Array.isArray(result.annotations) ? result.annotations : []);
+    }).catch((reason) => {
+      if (active) setAnnotationError(reason instanceof Error ? reason.message : "无法读取批注");
+    });
+    return () => { active = false; };
+  }, [book.id]);
+
+  const createAnnotation = useCallback(async (input: { kind: AnnotationKind; locator: string; text?: string; note?: string; color?: string }) => {
+    setAnnotationBusy(true);
+    setAnnotationError("");
+    try {
+      const created = await saveAnnotation(book.id, input);
+      setAnnotations((current) => [created, ...current]);
+      setAnnotationSelection(undefined);
+    } catch (reason) {
+      setAnnotationError(reason instanceof Error ? reason.message : "保存批注失败");
+    } finally {
+      setAnnotationBusy(false);
+    }
+  }, [book.id]);
+
+  const removeAnnotation = useCallback(async (annotation: Annotation) => {
+    setAnnotationBusy(true);
+    setAnnotationError("");
+    try {
+      await deleteAnnotation(book.id, annotation.id);
+      setAnnotations((current) => current.filter((item) => item.id !== annotation.id));
+    } catch (reason) {
+      setAnnotationError(reason instanceof Error ? reason.message : "删除批注失败");
+    } finally {
+      setAnnotationBusy(false);
+    }
+  }, [book.id]);
+
+  const locateAnnotation = useCallback((annotation: Annotation) => {
+    if (annotation.locator.startsWith("epubcfi(")) {
+      controls?.goToLocator?.(annotation.locator);
+    } else {
+      try {
+        const saved = JSON.parse(annotation.locator) as { fraction?: number };
+        if (typeof saved.fraction === "number") controls?.seek?.(saved.fraction);
+      } catch { /* Older non-EPUB locators are best-effort only. */ }
+    }
+  }, [controls]);
+
+  const handleAnnotationSelection = useCallback((selection: ReaderSelection) => {
+    setAnnotationSelection(selection);
+    setPanel("annotations");
+  }, []);
+
+  const handleAnnotationClick = useCallback((locator: string) => {
+    const found = annotations.find((item) => item.locator === locator);
+    if (!found) return;
+    setAnnotationSelection(undefined);
+    setPanel("annotations");
+  }, [annotations]);
+
+  const currentAnnotationLocator = controls?.currentLocator?.startsWith("epubcfi(")
+    ? controls.currentLocator
+    : JSON.stringify({ fraction: progress });
 
   useReadingTimer(book.id);
   useEffect(() => { setProgress(book.progress); setPanel(undefined); }, [book]);
@@ -65,11 +137,12 @@ export function Reader({ book, collection, onBook, onClose }: { book: Book; coll
     <div className="reader-body">
       {imageComic && <ComicReader book={book} settings={settings} direction={direction} onCenter={toggleMenu} onControls={connectControls} onProgress={setProgress} />}
       {book.format === "txt" && <TextReader book={book} settings={settings} customFontURL={customFontURL} onCenter={toggleMenu} onControls={connectControls} onProgress={setProgress} />}
-      {!imageComic && (book.format === "epub" || book.format === "mobi" || book.format === "azw3") && <FoliateReader book={book} settings={settings} customFontURL={customFontURL} onCenter={toggleMenu} onControls={connectControls} onProgress={setProgress} />}
+      {!imageComic && (book.format === "epub" || book.format === "mobi" || book.format === "azw3") && <FoliateReader book={book} settings={settings} customFontURL={customFontURL} annotations={annotations} onSelection={handleAnnotationSelection} onAnnotationClick={handleAnnotationClick} onCenter={toggleMenu} onControls={connectControls} onProgress={setProgress} />}
       {book.format === "pdf" && <PDFReader book={book} settings={settings} onCenter={toggleMenu} onControls={connectControls} onProgress={setProgress} />}
     </div>
     <small className="reader-location">{controls?.location ?? `${Math.round(progress * 100)}%`}</small>
-    {panel === "menu" && <ReaderChrome book={book} collection={collection} progress={progress} controls={controls} onBook={onBook} onSettings={() => setPanel("settings")} onLibrary={onClose} />}
+    {panel === "menu" && <ReaderChrome book={book} collection={collection} progress={progress} controls={controls} onBook={onBook} onSettings={() => setPanel("settings")} onAnnotations={openAnnotations} onLibrary={onClose} />}
+    {panel === "annotations" && <AnnotationPanel book={book} annotations={annotations} selection={annotationSelection} currentLocator={currentAnnotationLocator} busy={annotationBusy} error={annotationError} onClose={() => { setPanel(undefined); setAnnotationSelection(undefined); }} onBookmark={() => void createAnnotation({ kind: "bookmark", locator: currentAnnotationLocator })} onSaveSelection={(kind, note, color) => annotationSelection && void createAnnotation({ kind, locator: annotationSelection.locator, text: annotationSelection.text, note, color })} onSaveCurrentNote={(note) => void createAnnotation({ kind: "note", locator: currentAnnotationLocator, note })} onLocate={locateAnnotation} onDelete={(annotation) => void removeAnnotation(annotation)} />}
     {panel === "settings" && <SettingsPanel
       settings={settings}
       templates={[...builtInTemplates, ...customTemplates]}
@@ -87,7 +160,7 @@ export function Reader({ book, collection, onBook, onClose }: { book: Book; coll
   </div>;
 }
 
-function ReaderChrome({ book, collection, progress, controls, onBook, onSettings, onLibrary }: { book: Book; collection: Book[]; progress: number; controls?: ReaderControls; onBook: (book: Book) => void; onSettings: () => void; onLibrary: () => void }) {
+function ReaderChrome({ book, collection, progress, controls, onBook, onSettings, onAnnotations, onLibrary }: { book: Book; collection: Book[]; progress: number; controls?: ReaderControls; onBook: (book: Book) => void; onSettings: () => void; onAnnotations: () => void; onLibrary: () => void }) {
   const [query, setQuery] = useState("");
   const [descending, setDescending] = useState(false);
   const [page, setPage] = useState(0);
@@ -137,8 +210,74 @@ function ReaderChrome({ book, collection, progress, controls, onBook, onSettings
       <button aria-label="下一页" onClick={controls?.next}><ChevronRight /></button>
       <button className={`reader-menu-button ${chaptersOpen ? "active" : ""}`} aria-label="章节与卷册" aria-pressed={chaptersOpen} onClick={() => setChaptersOpen((open) => !open)}><ListTree size={17} /><span>章节</span></button>
       <button className="reader-menu-button" aria-label="阅读设置" onClick={onSettings}><Settings2 size={17} /><span>设置</span></button>
+      <button className="reader-menu-button" aria-label="书签、划线和笔记" onClick={onAnnotations}><Bookmark size={17} /><span>批注</span></button>
     </div>
   </div>;
+}
+
+function AnnotationPanel({ book, annotations, selection, currentLocator, busy, error, onClose, onBookmark, onSaveSelection, onSaveCurrentNote, onLocate, onDelete }: {
+  book: Book;
+  annotations: Annotation[];
+  selection?: ReaderSelection;
+  currentLocator: string;
+  busy: boolean;
+  error: string;
+  onClose: () => void;
+  onBookmark: () => void;
+  onSaveSelection: (kind: AnnotationKind, note: string, color: string) => void;
+  onSaveCurrentNote: (note: string) => void;
+  onLocate: (annotation: Annotation) => void;
+  onDelete: (annotation: Annotation) => void;
+}) {
+  const [note, setNote] = useState("");
+  const [currentNote, setCurrentNote] = useState("");
+  const [color, setColor] = useState("#f1cf69");
+  useEffect(() => setNote(""), [selection?.locator]);
+  return <aside className="annotation-panel" role="dialog" aria-label={`《${book.title}》批注`}>
+    <header><div><small>阅读同步</small><strong>书签与批注</strong></div><button aria-label="关闭批注" onClick={onClose}><X size={18} /></button></header>
+    {selection ? <section className="annotation-selection">
+      <div className="annotation-section-label"><Highlighter size={14} />已选文字</div>
+      <blockquote>{selection.text}</blockquote>
+      <label className="annotation-note-field"><span>附加笔记</span><textarea value={note} onChange={(event) => setNote(event.target.value)} maxLength={16000} placeholder="写下这一段的想法" /></label>
+      <div className="annotation-actions">
+        <label className="annotation-color" title="划线颜色"><input type="color" value={color} onChange={(event) => setColor(event.target.value)} /></label>
+        <button disabled={busy} onClick={() => onSaveSelection("highlight", note, color)}><Highlighter size={14} />保存划线</button>
+        <button disabled={busy} onClick={() => onSaveSelection("note", note, color)}><StickyNote size={14} />保存笔记</button>
+      </div>
+    </section> : <p className="annotation-hint">选择正文中的一段文字后，可以在这里保存划线或笔记。</p>}
+    <section className="annotation-current">
+      <div className="annotation-section-label"><Bookmark size={14} />当前位置</div>
+      <div className="annotation-actions"><button disabled={busy || !currentLocator} onClick={onBookmark}><Bookmark size={14} />添加书签</button></div>
+      <form onSubmit={(event) => { event.preventDefault(); if (currentNote.trim()) { onSaveCurrentNote(currentNote.trim()); setCurrentNote(""); } }}>
+        <textarea value={currentNote} onChange={(event) => setCurrentNote(event.target.value)} maxLength={16000} placeholder="为当前位置写笔记" />
+        <button type="submit" disabled={busy || !currentNote.trim()}><StickyNote size={14} />保存当前位置笔记</button>
+      </form>
+    </section>
+    {error && <p className="annotation-error">{error}</p>}
+    <section className="annotation-list">
+      <div className="annotation-section-label">本书的批注 <small>{annotations.length}</small></div>
+      {annotations.length ? annotations.map((annotation) => <article key={annotation.id} className="annotation-item">
+        <button className="annotation-item-main" onClick={() => onLocate(annotation)}>
+          <span className="annotation-kind">{annotationLabel(annotation.kind)}</span>
+          {annotation.text && <strong>{annotation.text}</strong>}
+          {annotation.note && <p>{annotation.note}</p>}
+          <small>{formatAnnotationDate(annotation.updated_at)}</small>
+        </button>
+        <button className="annotation-delete" aria-label="删除批注" disabled={busy} onClick={() => onDelete(annotation)}><Trash2 size={14} /></button>
+      </article>) : <p className="annotation-empty">还没有批注</p>}
+    </section>
+  </aside>;
+}
+
+function annotationLabel(kind: AnnotationKind) {
+  if (kind === "highlight") return "划线";
+  if (kind === "note") return "笔记";
+  return "书签";
+}
+
+function formatAnnotationDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "" : new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
 function SettingsPanel({ settings, templates, styleable, visualPages, onChange, onClose, onSave, onDelete }: {

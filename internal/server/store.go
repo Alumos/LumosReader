@@ -14,11 +14,25 @@ type Progress struct {
 	Position  float64   `json:"position"`
 	Locator   string    `json:"locator,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
+	DeviceID  string    `json:"-"`
 }
 
 type BookMetadata struct {
 	Favorite bool     `json:"favorite"`
 	Tags     []string `json:"tags"`
+}
+
+type Annotation struct {
+	ID        string    `json:"id"`
+	BookID    string    `json:"book_id"`
+	Kind      string    `json:"kind"`
+	Locator   string    `json:"locator"`
+	Text      string    `json:"text,omitempty"`
+	Note      string    `json:"note,omitempty"`
+	Color     string    `json:"color,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	DeviceID  string    `json:"-"`
 }
 
 type Bookshelf struct {
@@ -60,7 +74,8 @@ func openStore(path string) (*store, error) {
 		book_id TEXT PRIMARY KEY,
 		position REAL NOT NULL,
 		locator TEXT NOT NULL DEFAULT '',
-		updated_at TEXT NOT NULL
+		updated_at TEXT NOT NULL,
+		device_id TEXT NOT NULL DEFAULT ''
 	);
 	CREATE TABLE IF NOT EXISTS shelves (
 		name TEXT PRIMARY KEY,
@@ -79,6 +94,19 @@ func openStore(path string) (*store, error) {
 		favorite INTEGER NOT NULL DEFAULT 0,
 		tags TEXT NOT NULL DEFAULT '[]'
 	);
+	CREATE TABLE IF NOT EXISTS annotations (
+		id TEXT PRIMARY KEY,
+		book_id TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		locator TEXT NOT NULL,
+		text TEXT NOT NULL DEFAULT '',
+		note TEXT NOT NULL DEFAULT '',
+		color TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		device_id TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS annotations_book_idx ON annotations(book_id, updated_at DESC);
 	CREATE INDEX IF NOT EXISTS reading_time_day_idx ON reading_time(day)`); err != nil {
 		db.Close()
 		return nil, err
@@ -94,6 +122,17 @@ func openStore(path string) (*store, error) {
 			return nil, err
 		}
 	}
+	var hasProgressDeviceID int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('progress') WHERE name = 'device_id'`).Scan(&hasProgressDeviceID); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if hasProgressDeviceID == 0 {
+		if _, err := db.Exec(`ALTER TABLE progress ADD COLUMN device_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	return &store{db: db}, nil
 }
 
@@ -102,7 +141,7 @@ func (s *store) Close() error {
 }
 
 func (s *store) AllProgress() (map[string]Progress, error) {
-	rows, err := s.db.Query(`SELECT book_id, position, locator, updated_at FROM progress`)
+	rows, err := s.db.Query(`SELECT book_id, position, locator, updated_at, device_id FROM progress`)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +158,7 @@ func (s *store) AllProgress() (map[string]Progress, error) {
 }
 
 func (s *store) Progress(bookID string) (Progress, bool, error) {
-	progress, err := scanProgress(s.db.QueryRow(`SELECT book_id, position, locator, updated_at FROM progress WHERE book_id = ?`, bookID))
+	progress, err := scanProgress(s.db.QueryRow(`SELECT book_id, position, locator, updated_at, device_id FROM progress WHERE book_id = ?`, bookID))
 	if err == sql.ErrNoRows {
 		return Progress{}, false, nil
 	}
@@ -127,9 +166,9 @@ func (s *store) Progress(bookID string) (Progress, bool, error) {
 }
 
 func (s *store) SaveProgress(progress Progress) error {
-	_, err := s.db.Exec(`INSERT INTO progress (book_id, position, locator, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(book_id) DO UPDATE SET position = excluded.position, locator = excluded.locator, updated_at = excluded.updated_at`,
-		progress.BookID, progress.Position, progress.Locator, progress.UpdatedAt.Format(time.RFC3339Nano))
+	_, err := s.db.Exec(`INSERT INTO progress (book_id, position, locator, updated_at, device_id) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(book_id) DO UPDATE SET position = excluded.position, locator = excluded.locator, updated_at = excluded.updated_at, device_id = excluded.device_id`,
+		progress.BookID, progress.Position, progress.Locator, progress.UpdatedAt.Format(time.RFC3339Nano), progress.DeviceID)
 	return err
 }
 
@@ -207,6 +246,83 @@ func (s *store) SaveMetadata(bookID string, metadata BookMetadata) error {
 	_, err = s.db.Exec(`INSERT INTO book_metadata (book_id, favorite, tags) VALUES (?, ?, ?)
 		ON CONFLICT(book_id) DO UPDATE SET favorite = excluded.favorite, tags = excluded.tags`, bookID, favorite, string(tags))
 	return err
+}
+
+func (s *store) SaveMetadataBatch(updates map[string]BookMetadata) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for bookID, metadata := range updates {
+		tags, err := json.Marshal(metadata.Tags)
+		if err != nil {
+			return err
+		}
+		favorite := 0
+		if metadata.Favorite {
+			favorite = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO book_metadata (book_id, favorite, tags) VALUES (?, ?, ?)
+			ON CONFLICT(book_id) DO UPDATE SET favorite = excluded.favorite, tags = excluded.tags`, bookID, favorite, string(tags)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *store) Annotations(bookID string) ([]Annotation, error) {
+	rows, err := s.db.Query(`SELECT id, book_id, kind, locator, text, note, color, created_at, updated_at, device_id
+		FROM annotations WHERE book_id = ? ORDER BY updated_at DESC, id DESC`, bookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Annotation, 0)
+	for rows.Next() {
+		item, err := scanAnnotation(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *store) Annotation(bookID, id string) (Annotation, bool, error) {
+	annotation, err := scanAnnotation(s.db.QueryRow(`SELECT id, book_id, kind, locator, text, note, color, created_at, updated_at, device_id
+		FROM annotations WHERE book_id = ? AND id = ?`, bookID, id))
+	if err == sql.ErrNoRows {
+		return Annotation{}, false, nil
+	}
+	return annotation, err == nil, err
+}
+
+func (s *store) SaveAnnotation(annotation Annotation) error {
+	_, err := s.db.Exec(`INSERT INTO annotations (id, book_id, kind, locator, text, note, color, created_at, updated_at, device_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, annotation.ID, annotation.BookID, annotation.Kind, annotation.Locator,
+		annotation.Text, annotation.Note, annotation.Color, annotation.CreatedAt.Format(time.RFC3339Nano), annotation.UpdatedAt.Format(time.RFC3339Nano), annotation.DeviceID)
+	return err
+}
+
+func (s *store) UpdateAnnotation(annotation Annotation) (bool, error) {
+	result, err := s.db.Exec(`UPDATE annotations SET kind = ?, locator = ?, text = ?, note = ?, color = ?, updated_at = ?, device_id = ?
+		WHERE id = ? AND book_id = ?`, annotation.Kind, annotation.Locator, annotation.Text, annotation.Note, annotation.Color,
+		annotation.UpdatedAt.Format(time.RFC3339Nano), annotation.DeviceID, annotation.ID, annotation.BookID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
+}
+
+func (s *store) DeleteAnnotation(bookID, id string) (bool, error) {
+	result, err := s.db.Exec(`DELETE FROM annotations WHERE book_id = ? AND id = ?`, bookID, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
 func (s *store) Shelves() ([]Bookshelf, error) {
@@ -292,7 +408,7 @@ type rowScanner interface {
 func scanProgress(row rowScanner) (Progress, error) {
 	var progress Progress
 	var updatedAt string
-	if err := row.Scan(&progress.BookID, &progress.Position, &progress.Locator, &updatedAt); err != nil {
+	if err := row.Scan(&progress.BookID, &progress.Position, &progress.Locator, &updatedAt, &progress.DeviceID); err != nil {
 		return Progress{}, err
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, updatedAt)
@@ -305,4 +421,22 @@ func scanProgress(row rowScanner) (Progress, error) {
 	}
 	progress.UpdatedAt = parsed
 	return progress, nil
+}
+
+func scanAnnotation(row rowScanner) (Annotation, error) {
+	var annotation Annotation
+	var createdAt, updatedAt string
+	if err := row.Scan(&annotation.ID, &annotation.BookID, &annotation.Kind, &annotation.Locator, &annotation.Text, &annotation.Note, &annotation.Color, &createdAt, &updatedAt, &annotation.DeviceID); err != nil {
+		return Annotation{}, err
+	}
+	var err error
+	annotation.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return Annotation{}, fmt.Errorf("parse annotation creation timestamp: %w", err)
+	}
+	annotation.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAt)
+	if err != nil {
+		return Annotation{}, fmt.Errorf("parse annotation update timestamp: %w", err)
+	}
+	return annotation, nil
 }

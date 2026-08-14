@@ -13,7 +13,7 @@ export function warmBookIndex(book: Book) {
     if (cancelled) return;
     void import("foliate-js/view.js").then(async ({ makeBook }) => {
       if (cancelled) return;
-      const parsed = await makeBook(new RemoteFile(contentURL(book), `${book.title}.${book.format}`, book.size, bookMIME(book.format)));
+      const parsed = await makeBook(new RemoteFile(contentURL(book), `${book.title}.${book.format}`, book.size, bookMIME(book.format), book.modified));
       if (cancelled) {
         parsed.destroy?.();
         return;

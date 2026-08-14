@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -75,7 +76,7 @@ func TestProgressRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	want := Progress{BookID: "book", Position: .25, Locator: "page-2", UpdatedAt: time.Now().UTC().Round(0)}
+	want := Progress{BookID: "book", Position: .25, Locator: "page-2", UpdatedAt: time.Now().UTC().Round(0), DeviceID: "android-test"}
 	if err := store.SaveProgress(want); err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +86,123 @@ func TestProgressRoundTrip(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestBookQueryAndBatchMetadataAPI(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"alpha.txt", "beta.txt", "gamma.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := openStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(config{libraryDir: root}, store, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}})
+	if _, err := a.scan(); err != nil {
+		t.Fatal(err)
+	}
+	books := a.library.List()
+	if len(books) != 3 {
+		t.Fatalf("got %d books, want 3", len(books))
+	}
+	alphaID := ""
+	for _, book := range books {
+		if book.Title == "alpha" {
+			alphaID = book.ID
+			break
+		}
+	}
+	if alphaID == "" {
+		t.Fatal("alpha book was not scanned")
+	}
+	if err := store.SaveMetadata(alphaID, BookMetadata{Favorite: true, Tags: []string{"待读"}}); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/books?q=alpha&favorite=true&page=1&page_size=1", nil)
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, request)
+	var page struct {
+		Books    []Book `json:"books"`
+		Count    int    `json:"count"`
+		Total    int    `json:"total"`
+		PageSize int    `json:"page_size"`
+	}
+	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&page) != nil || page.Count != 1 || page.Total != 1 || page.PageSize != 1 || page.Books[0].Title != "alpha" {
+		t.Fatalf("unexpected filtered page: %d %#v %s", response.Code, page, response.Body.String())
+	}
+	batch := httptest.NewRequest(http.MethodPost, "/api/books/batch-metadata", strings.NewReader(`{"ids":["`+books[1].ID+`","`+books[2].ID+`"],"favorite":true,"tags":["科幻"]}`))
+	batch.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, batch)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"count":2`) {
+		t.Fatalf("unexpected batch response: %d %s", response.Code, response.Body.String())
+	}
+	for _, book := range books[1:] {
+		metadata, found, err := store.Metadata(book.ID)
+		if err != nil || !found || !metadata.Favorite || !slices.Equal(metadata.Tags, []string{"科幻"}) {
+			t.Fatalf("batch metadata missing for %s: %#v found=%v err=%v", book.ID, metadata, found, err)
+		}
+	}
+}
+
+func TestAnnotationAPI(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "book.txt"), []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(config{libraryDir: root}, store, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}})
+	if _, err := a.scan(); err != nil {
+		t.Fatal(err)
+	}
+	book := a.library.List()[0]
+	emptyRead := httptest.NewRequest(http.MethodGet, "/api/books/"+book.ID+"/annotations", nil)
+	emptyResponse := httptest.NewRecorder()
+	a.routes().ServeHTTP(emptyResponse, emptyRead)
+	var emptyList struct {
+		Annotations []Annotation `json:"annotations"`
+	}
+	if emptyResponse.Code != http.StatusOK || json.NewDecoder(emptyResponse.Body).Decode(&emptyList) != nil || emptyList.Annotations == nil {
+		t.Fatalf("unexpected empty annotation list: %d %s", emptyResponse.Code, emptyResponse.Body.String())
+	}
+	create := httptest.NewRequest(http.MethodPost, "/api/books/"+book.ID+"/annotations", strings.NewReader(`{"kind":"highlight","locator":"epubcfi(/6/2!/4/2)","text":"一段文字","color":"#f1cf69"}`))
+	create.Header.Set("Content-Type", "application/json")
+	create.Header.Set("X-Lumos-Device-ID", "web-test")
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, create)
+	var annotation Annotation
+	if response.Code != http.StatusCreated || json.NewDecoder(response.Body).Decode(&annotation) != nil || annotation.ID == "" || annotation.DeviceID != "" {
+		t.Fatalf("unexpected annotation response: %d %#v %s", response.Code, annotation, response.Body.String())
+	}
+	read := httptest.NewRequest(http.MethodGet, "/api/books/"+book.ID+"/annotations", nil)
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, read)
+	var list struct {
+		Annotations []Annotation `json:"annotations"`
+	}
+	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&list) != nil || len(list.Annotations) != 1 || list.Annotations[0].Text != "一段文字" {
+		t.Fatalf("unexpected annotation list: %d %#v %s", response.Code, list, response.Body.String())
+	}
+	update := httptest.NewRequest(http.MethodPut, "/api/books/"+book.ID+"/annotations/"+annotation.ID, strings.NewReader(`{"kind":"note","locator":"json-locator","note":"我的想法"}`))
+	update.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, update)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"kind":"note"`) || !strings.Contains(response.Body.String(), `"我的想法"`) {
+		t.Fatalf("unexpected annotation update: %d %s", response.Code, response.Body.String())
+	}
+	remove := httptest.NewRequest(http.MethodDelete, "/api/books/"+book.ID+"/annotations/"+annotation.ID, nil)
+	response = httptest.NewRecorder()
+	a.routes().ServeHTTP(response, remove)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("unexpected annotation delete: %d %s", response.Code, response.Body.String())
 	}
 }
 

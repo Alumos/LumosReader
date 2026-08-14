@@ -24,12 +24,16 @@ export type ReadingTemplate = {
 
 export type Chapter = { label: string; href: string; level: number };
 
+export type ReaderSelection = { locator: string; text: string };
+
 export type ReaderControls = {
   previous: () => void;
   next: () => void;
   seek?: (progress: number) => void;
   chapters?: Chapter[];
   location?: string;
+  currentLocator?: string;
+  goToLocator?: (locator: string) => void;
   currentChapter?: string;
   goToChapter?: (href: string) => void;
 };

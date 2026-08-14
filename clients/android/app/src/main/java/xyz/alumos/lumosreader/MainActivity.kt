@@ -74,6 +74,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
+import java.util.UUID
 
 private enum class AppPage { CONNECTION, LOGIN, LIBRARY, SETTINGS, STATS, FONTS, CACHE, SHELVES, ABOUT }
 
@@ -83,6 +84,11 @@ class MainActivity : ComponentActivity() {
     private val warmupHandler = Handler(Looper.getMainLooper())
     private var indexWarmup: Runnable? = null
     private val prefs by lazy { getSharedPreferences("lumos_connection", MODE_PRIVATE) }
+    private val deviceId by lazy {
+        prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("device_id", it).apply()
+        }
+    }
     private val secureCookie by lazy { SecureCookieStore(this) }
     private var page by mutableStateOf(AppPage.CONNECTION)
     private var loading by mutableStateOf(false)
@@ -174,10 +180,10 @@ class MainActivity : ComponentActivity() {
         Text("微光阅", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
         Text("连接你的书库", style = MaterialTheme.typography.titleLarge)
         var address by rememberSaveable { mutableStateOf(prefs.getString("address", "").orEmpty()) }
-        OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), label = { Text("服务器地址") }, placeholder = { Text("http://192.168.1.100:7767") }, singleLine = true)
+        OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), label = { Text("服务器地址") }, placeholder = { Text("read.alumos.xyz:16666") }, singleLine = true)
         ErrorText()
         Button({ connect(address.trim(), null, false) }, Modifier.fillMaxWidth().height(50.dp), enabled = address.isNotBlank(), border = lumosBorder(einkEnabled), colors = lumosButtonColors(einkEnabled)) { Text("连接服务器") }
-        Text("公网地址建议使用 HTTPS", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        Text("可省略 http:// 或 https://，应用会自动尝试；公网地址建议使用 HTTPS", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 
     @Composable
@@ -736,6 +742,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect(address: String, cookie: String?, automatic: Boolean) {
+        LumosSession.setDeviceId(deviceId)
         if (address.isBlank()) { error = "请输入服务器地址"; return }
         loading = true; error = ""
         LumosSession.connect(address, cookie) { result -> loading = false; result.onSuccess { (info, session) -> server = info; prefs.edit().putString("address", LumosSession.client?.baseUrl()).apply(); if (session.authenticated || !info.authRequired) { persistCookie(); loadBooks() } else page = AppPage.LOGIN }.onFailure { page = AppPage.CONNECTION; error = (if (automatic) "上次的服务器暂时无法连接：" else "") + LumosSession.friendlyError(it) } }
@@ -925,7 +932,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun openBook(book: Book) { LumosSession.selectedBook = book; LumosSession.selectedCollection = listOf(book); startActivity(Intent(this, ReaderActivity::class.java)) }
-    private fun disconnect() { LumosSession.disconnect(); prefs.edit().clear().apply(); secureCookie.clear(); updateBookList(emptyList()); page = AppPage.CONNECTION }
+    private fun disconnect() { LumosSession.disconnect(); prefs.edit().remove("address").apply(); secureCookie.clear(); updateBookList(emptyList()); page = AppPage.CONNECTION }
     private fun persistCookie() = LumosSession.cookie()?.let(secureCookie::write)
     private fun uploadFont(uri: Uri) { val name = queryDisplayName(uri); if (name.substringAfterLast('.', "").lowercase() !in FontStorage.EXTENSIONS) { banner = "仅支持 TTF、OTF、WOFF 和 WOFF2 字体"; return }; val temporary = File.createTempFile("lumos-font-", ".${name.substringAfterLast('.')}", cacheDir); runCatching { contentResolver.openInputStream(uri)!!.use { input -> temporary.outputStream().use(input::copyTo) } }.onFailure { banner = "无法读取字体" }.onSuccess { loading = true; LumosSession.uploadFont(temporary.absolutePath, name) { result -> temporary.delete(); loading = false; result.onSuccess { banner = "字体已上传"; loadFonts() }.onFailure { banner = LumosSession.friendlyError(it) } } } }
     private fun queryDisplayName(uri: Uri): String { contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) return it.getString(0).substringAfterLast('/').substringAfterLast('\\') }; return "font.ttf" }
